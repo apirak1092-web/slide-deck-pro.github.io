@@ -8,6 +8,8 @@
   const NOTES_KEY = 'slidedeck_notes_v1';
   const BASE_URL_KEY = 'slidedeck_qr_base_v1';
   const REMOTE_STYLE_ID = 'remoteViewportFixStyle';
+  const MAX_REMOTE_DATA_URL = 160000;
+  const MAX_REMOTE_CACHE = 24;
 
   const $ = (id) => document.getElementById(id);
   const bc = ('BroadcastChannel' in window) ? new BroadcastChannel(CHANNEL_NAME) : null;
@@ -84,7 +86,7 @@
     btnCopyUrl: $('btnCopyUrl'),
     btnOpenRemoteSelf: $('btnOpenRemoteSelf'),
     toast: $('toast'),
-    // Mobile Remote
+    // Mobile / Tablet Remote
     rmRoomStatus: $('rmRoomStatus'),
     rmBackToHost: $('rmBackToHost'),
     rmTargets: $('rmTargets'),
@@ -144,7 +146,9 @@
       black: false,
       page: 0,
       total: 0,
-      displays: ['A', 'B']
+      displays: ['A', 'B'],
+      shownKey: '',
+      lastSeq: 0
     }
   };
 
@@ -152,6 +156,10 @@
   const memBuffers = new Map(); // fallback if IndexedDB unavailable
   const popWins = new Map(); // displayId -> Window
   const onlineProjectors = new Set();
+  const remotePreviewCache = new Map(); // `${deckId}:${page}` -> dataUrl (<= 160 KB)
+
+  const remoteEncCanvas = document.createElement('canvas'); // PDF.js render canvas for remote preview
+  const remoteOutCanvas = document.createElement('canvas'); // Crop/resize JPEG encoder canvas
 
   let stageRect = null;
   let stageOrig = { w: 1920, h: 1080 };
@@ -165,14 +173,22 @@
 
   let nextTask = null;
   let nextGen = 0;
-  let previewTimer = null;
+  let noteSyncTimer = null;
+  let remoteFallbackTimer = null;
+  let remoteRetryTimer = null;
   let wheelTimer = null;
   let toastTimer = null;
   let thumbQueue = [];
   let thumbRunning = false;
 
+  let remotePreviewSeq = 0;
+  let remoteRenderBusy = false;
+  let remoteRenderQueued = null;
+
   let remoteFixActive = false;
   let remoteModifiedAncestors = [];
+  let lastSlideAspect = 16 / 9;
+  let lastPadExtraH = 16;
 
   // ================= HELPERS =================
   function makeDisplay(id) {
@@ -275,6 +291,77 @@
     const lib = await waitForGlobal('pdfjsLib');
     lib.GlobalWorkerOptions.workerSrc = `${PDF_CDN}build/pdf.worker.min.js`;
     return lib;
+  }
+
+  function safeSendConn(conn, msg) {
+    if (!conn || !conn.open) return false;
+    try {
+      conn.send(msg);
+      return true;
+    } catch (err) {
+      console.warn('[Peer send]', err);
+      return false;
+    }
+  }
+
+  function broadcastToRemotes(msg, targetConn) {
+    if (targetConn) {
+      safeSendConn(targetConn, msg);
+      return;
+    }
+    for (const c of Array.from(state.remoteConns)) {
+      if (!c.open) {
+        state.remoteConns.delete(c);
+        continue;
+      }
+      safeSendConn(c, msg);
+    }
+  }
+
+  function setRemotePreviewCache(key, dataUrl) {
+    if (!key || !dataUrl) return;
+    if (remotePreviewCache.has(key)) remotePreviewCache.delete(key);
+    remotePreviewCache.set(key, dataUrl);
+    while (remotePreviewCache.size > MAX_REMOTE_CACHE) {
+      const oldestKey = remotePreviewCache.keys().next().value;
+      remotePreviewCache.delete(oldestKey);
+    }
+  }
+
+  function clearRemoteCacheForDeck(deckId) {
+    for (const k of Array.from(remotePreviewCache.keys())) {
+      if (k.startsWith(`${deckId}:`)) remotePreviewCache.delete(k);
+    }
+  }
+
+  // Always keeps WebRTC payloads under SCTP safe threshold across mobile & iPad Safari
+  function encodeCanvasToSafeJpeg(srcCanvas, sx, sy, sw, sh) {
+    if (!srcCanvas || sw < 2 || sh < 2) return null;
+    const profiles = [
+      { maxDim: 760, quality: 0.78 },
+      { maxDim: 640, quality: 0.66 },
+      { maxDim: 520, quality: 0.56 }
+    ];
+    let last = null;
+    for (const prof of profiles) {
+      const scale = Math.min(1, prof.maxDim / Math.max(sw, sh));
+      const tw = Math.max(1, Math.round(sw * scale));
+      const th = Math.max(1, Math.round(sh * scale));
+      if (remoteOutCanvas.width !== tw || remoteOutCanvas.height !== th) {
+        remoteOutCanvas.width = tw;
+        remoteOutCanvas.height = th;
+      }
+      const octx = remoteOutCanvas.getContext('2d', { alpha: false });
+      octx.setTransform(1, 0, 0, 1, 0, 0);
+      octx.fillStyle = '#ffffff';
+      octx.fillRect(0, 0, tw, th);
+      octx.imageSmoothingEnabled = true;
+      octx.imageSmoothingQuality = 'high';
+      octx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, tw, th);
+      last = remoteOutCanvas.toDataURL('image/jpeg', prof.quality);
+      if (last.length <= MAX_REMOTE_DATA_URL) return last;
+    }
+    return last;
   }
 
   // ================= INDEXEDDB =================
@@ -429,7 +516,7 @@
     let lib;
     try {
       lib = await ensurePdfLib();
-    } catch (err) {
+    } catch (_) {
       showToast('โหลดตัวอ่าน PDF ไม่สำเร็จ');
       return;
     }
@@ -450,7 +537,6 @@
         pdfDocs.set(id, doc);
         state.decks.push({ id, name: file.name, size: file.size, pageCount: doc.numPages });
 
-        // Auto-assign to displays that have no deck yet
         let assignedActive = false;
         for (const d of state.displays) {
           if (!d.deckId) {
@@ -497,14 +583,13 @@
       try { doc.destroy(); } catch (_) {}
       pdfDocs.delete(deckId);
     }
+    clearRemoteCacheForDeck(deckId);
     await dbDeleteDeck(deckId);
 
-    // Clear strokes for removed deck
     for (const key of Object.keys(state.strokes)) {
       if (key.startsWith(`${deckId}:`)) delete state.strokes[key];
     }
 
-    // Reset any displays pointing to the deleted deck (supports deleting down to 0 files)
     for (const d of state.displays) {
       if (d.deckId === deckId) {
         d.deckId = null;
@@ -541,7 +626,7 @@
   }
 
   // ================= VECTOR RENDERING =================
-  async function renderPdfToCanvas({ doc, pageNum, canvas, overlayCanvas, wrap, zoom, panX, panY, surround, genRef, taskRef, setRect, setOrig, drawOverlayFn }) {
+  async function renderPdfToCanvas({ doc, deckId, pageNum, canvas, overlayCanvas, wrap, zoom, panX, panY, surround, genRef, taskRef, setRect, setOrig, drawOverlayFn, onDone }) {
     if (!doc || !wrap) {
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -608,6 +693,9 @@
         if (overlayCanvas) overlayCanvas.style.transform = '';
         setRect(rect);
         if (drawOverlayFn) drawOverlayFn();
+        if (typeof onDone === 'function') {
+          onDone({ canvas, deckId, pageNum, zoom, rx, ry, rw, rh });
+        }
       }
       tmp.width = 0;
       tmp.height = 0;
@@ -617,6 +705,24 @@
     } finally {
       if (myGen === genRef.current()) taskRef.clear();
     }
+  }
+
+  function handleHostRenderedForRemote(info) {
+    if (!state.remoteConns.size || !info) return;
+    const d = getActiveDisplay();
+    if (!d || d.deckId !== info.deckId || d.page !== info.pageNum) return;
+    if (Math.abs(info.zoom - 1) >= 0.01) return;
+    if (state.remoteTarget !== 'ALL' && state.remoteTarget !== d.id) return;
+
+    const key = `${info.deckId}:${info.pageNum}`;
+    let dataUrl = remotePreviewCache.get(key) || null;
+    if (!dataUrl) {
+      dataUrl = encodeCanvasToSafeJpeg(info.canvas, info.rx, info.ry, info.rw, info.rh);
+      if (dataUrl) setRemotePreviewCache(key, dataUrl);
+    }
+    if (!dataUrl) return;
+    clearTimeout(remoteFallbackTimer);
+    sendRemotePayload(d, dataUrl, ++remotePreviewSeq, null);
   }
 
   function drawOverlayLayer(canvas, wrap, rect, display) {
@@ -679,6 +785,7 @@
   }
 
   function renderMainStage() {
+    if (remoteFixActive) return;
     const d = getActiveDisplay();
     const deck = getDeckById(d.deckId);
     dom.stageDisplayLabel.textContent = d.label;
@@ -698,8 +805,17 @@
     dom.noteInput.value = deck ? (state.notes[strokeKey(d)] || '') : '';
 
     const doc = deck ? pdfDocs.get(deck.id) : null;
+
+    // Avoid concurrent page.render() on the same PDFPageProxy when Fullscreen modal is open
+    if (!dom.fsModal.classList.contains('hidden')) {
+      renderFullscreenStage();
+      renderNextPreview(d, doc);
+      return;
+    }
+
     renderPdfToCanvas({
       doc,
+      deckId: d.deckId,
       pageNum: d.page,
       canvas: dom.baseCanvas,
       overlayCanvas: dom.overlayCanvas,
@@ -719,14 +835,15 @@
         if (r) { d.panX = r.panX; d.panY = r.panY; }
       },
       setOrig: (o) => { stageOrig = o; },
-      drawOverlayFn: () => drawOverlayLayer(dom.overlayCanvas, dom.stageWrap, stageRect, d)
+      drawOverlayFn: () => drawOverlayLayer(dom.overlayCanvas, dom.stageWrap, stageRect, d),
+      onDone: handleHostRenderedForRemote
     });
 
     renderNextPreview(d, doc);
-    if (!dom.fsModal.classList.contains('hidden')) renderFullscreenStage();
   }
 
   function renderFullscreenStage() {
+    if (remoteFixActive) return;
     const d = getActiveDisplay();
     const deck = getDeckById(d.deckId);
     dom.fsPageInfo.textContent = deck ? `${d.page} / ${deck.pageCount}` : '0 / 0';
@@ -737,6 +854,7 @@
     const doc = deck ? pdfDocs.get(deck.id) : null;
     renderPdfToCanvas({
       doc,
+      deckId: d.deckId,
       pageNum: d.page,
       canvas: dom.fsBaseCanvas,
       overlayCanvas: dom.fsOverlayCanvas,
@@ -753,7 +871,8 @@
       },
       setRect: (r) => { fsRect = r; },
       setOrig: (o) => { fsOrig = o; },
-      drawOverlayFn: () => drawOverlayLayer(dom.fsOverlayCanvas, dom.fsWrap, fsRect, d)
+      drawOverlayFn: () => drawOverlayLayer(dom.fsOverlayCanvas, dom.fsWrap, fsRect, d),
+      onDone: handleHostRenderedForRemote
     });
   }
 
@@ -860,7 +979,6 @@
     const doc = pdfDocs.get(deck.id);
     if (!doc) return;
 
-    // Fast path: if already built for same deckId, only toggle active highlight
     if (dom.slideList.dataset.deckId === deck.id && dom.slideList.children.length === deck.pageCount) {
       Array.from(dom.slideList.children).forEach((el, idx) => {
         el.classList.toggle('active', idx + 1 === d.page);
@@ -963,7 +1081,7 @@
   }
 
   // ================= DISPLAY ACTIONS =================
-  function onDisplayChanged(d, reRenderStage = true) {
+  function onDisplayChanged(d, reRenderStage = true, forcePushRemote = false) {
     syncProjector(d);
     renderDisplayCards();
     if (d.id === state.activeDisplayId) {
@@ -976,13 +1094,15 @@
       }
       renderSlidePlaylist();
     }
-    scheduleRemotePreview(d.id);
+    if (forcePushRemote || d.id === state.remoteTarget || state.remoteTarget === 'ALL') {
+      pushRemoteUpdateImmediate(d.id, reRenderStage);
+    }
   }
 
   function refreshActiveViews() {
     renderMainStage();
     state.displays.forEach((d) => syncProjector(d));
-    scheduleRemotePreview(state.remoteTarget);
+    pushRemoteUpdateImmediate(state.remoteTarget, true);
   }
 
   function stepDisplay(d, delta) {
@@ -999,7 +1119,7 @@
     d.zoom = 1;
     d.panX = 0;
     d.panY = 0;
-    onDisplayChanged(d);
+    onDisplayChanged(d, true, true);
   }
 
   function setZoomAt(d, newZoom, focusClientX, focusClientY, wrapEl, rectObj, origObj) {
@@ -1243,7 +1363,7 @@
         d.panX = 0;
         d.panY = 0;
         dom.sorterModal.classList.add('hidden');
-        onDisplayChanged(d);
+        onDisplayChanged(d, true, true);
       });
       dom.sorterGrid.appendChild(card);
       enqueueThumb(c, doc, p, 300);
@@ -1299,14 +1419,17 @@
         conn.on('open', () => {
           dom.peerStatusText.textContent = `มือถือเชื่อมต่อแล้ว (${state.remoteConns.size})`;
           sendHostMeta(conn);
-          sendRemotePreview(state.remoteTarget, conn);
+          pushRemoteUpdateImmediate(state.remoteTarget, true, conn);
         });
-        conn.on('data', (data) => handleRemoteCmd(data));
+        conn.on('data', (data) => handleRemoteCmd(data, conn));
         conn.on('close', () => {
           state.remoteConns.delete(conn);
           dom.peerStatusText.textContent = state.remoteConns.size
             ? `มือถือเชื่อมต่อแล้ว (${state.remoteConns.size})`
             : 'พร้อมรับการเชื่อมต่อจากมือถือ';
+        });
+        conn.on('error', (err) => {
+          console.warn('[Host conn error]', err);
         });
       });
       peer.on('error', (err) => {
@@ -1324,48 +1447,14 @@
       displays: state.displays.map((d) => d.id),
       activeTarget: state.remoteTarget
     };
-    if (conn) conn.send(payload);
-    else state.remoteConns.forEach((c) => { if (c.open) c.send(payload); });
+    broadcastToRemotes(payload, conn);
   }
 
-  function scheduleRemotePreview(displayId) {
-    if (!state.remoteConns.size) return;
-    clearTimeout(previewTimer);
-    previewTimer = setTimeout(() => sendRemotePreview(displayId), 60);
-  }
-
-  async function sendRemotePreview(displayId, targetConn) {
-    if (!state.remoteConns.size && !targetConn) return;
-    const d = getDisplayById(displayId) || getActiveDisplay();
+  function buildMetaFields(d) {
     const deck = getDeckById(d.deckId);
     const note = deck ? (state.notes[strokeKey(d)] || '') : '';
-    let dataUrl = null;
-    if (deck) {
-      const doc = pdfDocs.get(deck.id);
-      if (doc) {
-        try {
-          const page = await doc.getPage(d.page);
-          const vp0 = page.getViewport({ scale: 1 });
-          const maxDim = 1080;
-          const scale = Math.min(maxDim / vp0.width, maxDim / vp0.height);
-          const vp = page.getViewport({ scale });
-          const c = document.createElement('canvas');
-          c.width = Math.round(vp.width);
-          c.height = Math.round(vp.height);
-          const ctx = c.getContext('2d', { alpha: false });
-          ctx.fillStyle = '#fff';
-          ctx.fillRect(0, 0, c.width, c.height);
-          await page.render({ canvasContext: ctx, viewport: vp }).promise;
-          dataUrl = c.toDataURL('image/jpeg', 0.86);
-          c.width = 0;
-          c.height = 0;
-        } catch (_) {}
-      }
-    }
-    const msg = {
-      type: 'PREVIEW',
+    return {
       displayId: d.id,
-      dataUrl,
       page: deck ? d.page : 0,
       total: deck ? deck.pageCount : 0,
       zoom: d.zoom,
@@ -1375,24 +1464,178 @@
       black: d.black,
       note
     };
-    if (targetConn) {
-      if (targetConn.open) targetConn.send(msg);
+  }
+
+  function sendRemotePayload(d, dataUrl, seq, targetConn) {
+    const msg = {
+      type: 'PREVIEW',
+      seq,
+      ...buildMetaFields(d),
+      dataUrl: dataUrl || null
+    };
+    broadcastToRemotes(msg, targetConn);
+  }
+
+  // Two-phase push: updates page counter/lock/notes at 0ms, then pushes compact <=160KB JPEG
+  function pushRemoteUpdateImmediate(displayId, needImage = true, targetConn = null) {
+    if (!state.remoteConns.size && !targetConn) return;
+    const d = getDisplayById(displayId === 'ALL' ? state.activeDisplayId : displayId) || getActiveDisplay();
+    if (!d) return;
+
+    const seq = ++remotePreviewSeq;
+    const deck = getDeckById(d.deckId);
+    if (!deck) {
+      sendRemotePayload(d, null, seq, targetConn);
+      return;
+    }
+
+    const key = `${d.deckId}:${d.page}`;
+    const cached = remotePreviewCache.get(key);
+    if (cached) {
+      clearTimeout(remoteFallbackTimer);
+      sendRemotePayload(d, cached, seq, targetConn);
+      return;
+    }
+
+    // Phase 1: send meta immediately so Remote UI never freezes behind a Fullscreen projector
+    broadcastToRemotes({ type: 'PREVIEW_META', seq, ...buildMetaFields(d) }, targetConn);
+
+    if (!needImage) return;
+
+    // Phase 2: render directly if tab is hidden (covered by Fullscreen projector) or inactive display
+    clearTimeout(remoteFallbackTimer);
+    const wrapEl = dom.fsModal.classList.contains('hidden') ? dom.stageWrap : dom.fsWrap;
+    const mustRenderDirect =
+      document.hidden ||
+      d.id !== state.activeDisplayId ||
+      Math.abs(d.zoom - 1) >= 0.01 ||
+      !wrapEl ||
+      wrapEl.clientWidth < 10;
+
+    if (mustRenderDirect) {
+      queueRemoteRender(d.id, seq, targetConn);
     } else {
-      state.remoteConns.forEach((c) => { if (c.open) c.send(msg); });
+      remoteFallbackTimer = setTimeout(() => {
+        if (!remotePreviewCache.has(key)) {
+          queueRemoteRender(d.id, seq, targetConn);
+        } else {
+          sendRemotePayload(d, remotePreviewCache.get(key), ++remotePreviewSeq, targetConn);
+        }
+      }, 180);
     }
   }
 
-  function handleRemoteCmd(cmd) {
+  function scheduleNoteSync(displayId) {
+    if (!state.remoteConns.size) return;
+    clearTimeout(noteSyncTimer);
+    noteSyncTimer = setTimeout(() => pushRemoteUpdateImmediate(displayId, false), 90);
+  }
+
+  function waitPromiseWithTimeout(promise, ms) {
+    return Promise.race([
+      promise.catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, ms))
+    ]);
+  }
+
+  function queueRemoteRender(displayId, seq, targetConn = null) {
+    remoteRenderQueued = { displayId, seq, targetConn };
+    if (remoteRenderBusy) return;
+    pumpRemoteRender();
+  }
+
+  async function pumpRemoteRender() {
+    remoteRenderBusy = true;
+    while (remoteRenderQueued) {
+      const job = remoteRenderQueued;
+      remoteRenderQueued = null;
+      await renderRemoteSlideNow(job.displayId, job.seq, job.targetConn, 0);
+    }
+    remoteRenderBusy = false;
+  }
+
+  async function renderRemoteSlideNow(displayId, seq, targetConn, attempt) {
+    if (!state.remoteConns.size && !targetConn) return;
+    const d = getDisplayById(displayId) || getActiveDisplay();
+    if (!d || !d.deckId) return;
+
+    const key = `${d.deckId}:${d.page}`;
+    const cached = remotePreviewCache.get(key);
+    if (cached) {
+      sendRemotePayload(d, cached, Math.max(seq, remotePreviewSeq), targetConn);
+      return;
+    }
+
+    const doc = pdfDocs.get(d.deckId);
+    if (!doc) return;
+
+    // Wait briefly if host is currently rendering on PDF.js to avoid concurrent PDFPageProxy conflicts
+    const activeHostTask = !dom.fsModal.classList.contains('hidden') ? fsTask : stageTask;
+    if (activeHostTask && activeHostTask.promise) {
+      await waitPromiseWithTimeout(activeHostTask.promise, 350);
+      const hitAfterWait = remotePreviewCache.get(key);
+      if (hitAfterWait) {
+        sendRemotePayload(d, hitAfterWait, Math.max(seq, remotePreviewSeq), targetConn);
+        return;
+      }
+    }
+
+    try {
+      const page = await doc.getPage(clamp(d.page, 1, doc.numPages));
+      const baseVp = page.getViewport({ scale: 1 });
+      const maxDim = 760;
+      const scale = Math.min(maxDim / Math.max(1, baseVp.width), maxDim / Math.max(1, baseVp.height));
+      const vp = page.getViewport({ scale });
+      const rw = Math.max(1, Math.round(vp.width));
+      const rh = Math.max(1, Math.round(vp.height));
+      if (remoteEncCanvas.width !== rw || remoteEncCanvas.height !== rh) {
+        remoteEncCanvas.width = rw;
+        remoteEncCanvas.height = rh;
+      }
+      const ctx = remoteEncCanvas.getContext('2d', { alpha: false });
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, rw, rh);
+      await page.render({
+        canvasContext: ctx,
+        viewport: vp,
+        intent: 'display',
+        background: '#ffffff'
+      }).promise;
+
+      const dataUrl = encodeCanvasToSafeJpeg(remoteEncCanvas, 0, 0, rw, rh);
+      if (dataUrl) {
+        setRemotePreviewCache(key, dataUrl);
+        sendRemotePayload(d, dataUrl, Math.max(seq, ++remotePreviewSeq), targetConn);
+      }
+    } catch (err) {
+      if (attempt < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 140));
+        await renderRemoteSlideNow(displayId, seq, targetConn, attempt + 1);
+      } else {
+        console.warn('[Remote preview render]', err);
+      }
+    }
+  }
+
+  function handleRemoteCmd(cmd, conn) {
     if (!cmd || !cmd.type) return;
+
+    if (cmd.type === 'SELECT_TARGET') {
+      state.remoteTarget = cmd.target === 'ALL' ? 'ALL' : (cmd.target || state.activeDisplayId);
+      pushRemoteUpdateImmediate(state.remoteTarget, true, conn);
+      return;
+    }
+
+    if (cmd.type === 'REQUEST_PREVIEW') {
+      const targetId = cmd.target === 'ALL' ? state.activeDisplayId : (cmd.target || state.remoteTarget);
+      pushRemoteUpdateImmediate(targetId, true, conn);
+      return;
+    }
+
     const targets = cmd.target === 'ALL'
       ? state.displays
       : [getDisplayById(cmd.target || state.remoteTarget)].filter(Boolean);
-
-    if (cmd.type === 'SELECT_TARGET') {
-      state.remoteTarget = cmd.target === 'ALL' ? state.activeDisplayId : (cmd.target || state.activeDisplayId);
-      sendRemotePreview(state.remoteTarget);
-      return;
-    }
 
     targets.forEach((d) => {
       switch (cmd.type) {
@@ -1401,31 +1644,32 @@
           break;
         case 'LOCK':
           d.locked = !d.locked;
-          onDisplayChanged(d, false);
+          onDisplayChanged(d, false, true);
           break;
         case 'BLACK':
           d.black = !d.black;
           if (d.black) d.white = false;
-          onDisplayChanged(d, false);
+          onDisplayChanged(d, false, true);
           break;
         case 'ZOOM':
           d.zoom = clamp(cmd.zoom || 1, 1, 4);
-          d.panX = cmd.panX || 0;
-          d.panY = cmd.panY || 0;
-          onDisplayChanged(d);
+          d.panX = d.zoom <= 1.005 ? 0 : (cmd.panX || 0);
+          d.panY = d.zoom <= 1.005 ? 0 : (cmd.panY || 0);
+          onDisplayChanged(d, true, false);
           break;
         case 'PAN':
           d.panX = clamp(cmd.panX || 0, -Math.max(0, (d.zoom - 1) / 2), Math.max(0, (d.zoom - 1) / 2));
           d.panY = clamp(cmd.panY || 0, -Math.max(0, (d.zoom - 1) / 2), Math.max(0, (d.zoom - 1) / 2));
-          onDisplayChanged(d);
+          onDisplayChanged(d, true, false);
           break;
         case 'LASER':
           state.laser[d.id] = cmd.active ? { active: true, x: cmd.x, y: cmd.y } : null;
           syncLaserToProjector(d.id);
-          if (d.id === state.activeDisplayId) {
-            drawOverlayLayer(dom.overlayCanvas, dom.stageWrap, stageRect, d);
+          if (d.id === state.activeDisplayId && !remoteFixActive) {
             if (!dom.fsModal.classList.contains('hidden')) {
               drawOverlayLayer(dom.fsOverlayCanvas, dom.fsWrap, fsRect, d);
+            } else {
+              drawOverlayLayer(dom.overlayCanvas, dom.stageWrap, stageRect, d);
             }
           }
           break;
@@ -1433,7 +1677,7 @@
     });
   }
 
-  // ================= MOBILE / IPAD REMOTE CLIENT =================
+  // ================= MOBILE / TABLET REMOTE CLIENT =================
   function ensureRemoteStyle() {
     if (document.getElementById(REMOTE_STYLE_ID)) return;
     const style = document.createElement('style');
@@ -1459,13 +1703,18 @@
       body.mode-remote #rmPreviewWrap {
         position: relative !important;
         box-sizing: border-box !important;
-        width: 100% !important;
         aspect-ratio: auto !important;
         overflow: hidden !important;
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
+        align-self: center !important;
+        margin-left: auto !important;
+        margin-right: auto !important;
+        flex: 0 0 auto !important;
         touch-action: none !important;
+        user-select: none !important;
+        -webkit-user-select: none !important;
       }
       body.mode-remote #rmPreviewImg:not(.hidden) {
         position: absolute !important;
@@ -1490,16 +1739,35 @@
       body.mode-remote #rmBadge,
       body.mode-remote #rmPanHint {
         z-index: 2 !important;
+        pointer-events: none !important;
       }
       body.mode-remote #rmPadPanel:not(.hidden) {
-        flex-shrink: 0 !important;
-        overflow: hidden !important;
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: center !important;
+        justify-content: center !important;
+        flex: 0 0 auto !important;
+        overflow: visible !important;
       }
       body.mode-remote #rmTouchpad {
+        position: relative !important;
+        box-sizing: border-box !important;
+        aspect-ratio: auto !important;
+        align-self: center !important;
+        margin-left: auto !important;
+        margin-right: auto !important;
+        flex: 0 0 auto !important;
+        overflow: hidden !important;
         touch-action: none !important;
+        user-select: none !important;
+        -webkit-user-select: none !important;
+      }
+      body.mode-remote #rmLaserDot {
+        pointer-events: none !important;
       }
       body.mode-remote #rmNotePanel:not(.hidden) {
-        flex-shrink: 0 !important;
+        flex: 0 0 auto !important;
+        box-sizing: border-box !important;
         overflow-y: auto !important;
       }
     `;
@@ -1517,6 +1785,90 @@
     remoteModifiedAncestors = [];
   }
 
+  function getElemMarginV(el) {
+    const cs = getComputedStyle(el);
+    return (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+  }
+
+  function getInnerWidth(el) {
+    if (!el) return window.innerWidth || 360;
+    const cs = getComputedStyle(el);
+    return Math.max(0, el.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0));
+  }
+
+  function findLowestCommonAncestor(a, b, limit) {
+    const seen = new Set();
+    let cur = a;
+    while (cur) {
+      seen.add(cur);
+      if (cur === limit) break;
+      cur = cur.parentElement;
+    }
+    cur = b;
+    while (cur) {
+      if (seen.has(cur)) return cur;
+      if (cur === limit) break;
+      cur = cur.parentElement;
+    }
+    return limit;
+  }
+
+  function measureOtherHeight(el, skipSet, isRoot = false) {
+    if (!el || el.nodeType !== 1 || skipSet.has(el)) return 0;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.position === 'fixed' || cs.position === 'absolute') return 0;
+
+    let containsSkip = false;
+    for (const target of skipSet) {
+      if (el.contains(target)) {
+        containsSkip = true;
+        break;
+      }
+    }
+
+    const marginV = isRoot ? 0 : getElemMarginV(el);
+    if (!containsSkip) {
+      return el.getBoundingClientRect().height + marginV;
+    }
+
+    const padV = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    const borderV = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+    const kids = Array.from(el.children).filter((child) => {
+      const ccs = getComputedStyle(child);
+      return ccs.display !== 'none' && ccs.position !== 'fixed' && ccs.position !== 'absolute';
+    });
+
+    const isRowFlex = cs.display.includes('flex') && !cs.flexDirection.startsWith('column');
+    const isMultiColGrid = cs.display.includes('grid') && cs.gridTemplateColumns.trim().split(/\s+/).length > 1;
+    if (isRowFlex || isMultiColGrid) {
+      let maxBranch = 0;
+      for (const k of kids) {
+        const bh = measureOtherHeight(k, skipSet, false);
+        if (bh > maxBranch) maxBranch = bh;
+      }
+      return padV + borderV + maxBranch + marginV;
+    }
+
+    const gapV = (cs.display.includes('flex') || cs.display.includes('grid')) ? (parseFloat(cs.rowGap) || 0) : 0;
+    let sum = padV + borderV + Math.max(0, kids.length - 1) * gapV;
+    for (const k of kids) {
+      sum += measureOtherHeight(k, skipSet, false);
+    }
+    return sum + marginV;
+  }
+
+  function applyExactBoxSize(el, w, h) {
+    if (!el) return;
+    el.style.setProperty('width', `${w}px`, 'important');
+    el.style.setProperty('height', `${h}px`, 'important');
+    el.style.setProperty('min-width', '0px', 'important');
+    el.style.setProperty('min-height', '0px', 'important');
+    el.style.setProperty('max-width', '100%', 'important');
+    el.style.setProperty('max-height', 'none', 'important');
+    el.style.setProperty('flex', '0 0 auto', 'important');
+  }
+
+  // Sizes BOTH Preview and Touchpad to the EXACT same pixel box & slide aspect ratio on mobile and tablet
   function applyRemoteLayoutFix() {
     if (!remoteFixActive || !dom.remoteApp || !dom.rmPreviewWrap) return;
     ensureRemoteStyle();
@@ -1529,9 +1881,14 @@
     dom.remoteApp.style.height = `${vh}px`;
     dom.remoteApp.style.maxHeight = `${vh}px`;
 
-    // Ensure intermediate wrappers between #rmPreviewWrap and #remoteApp shrink cleanly on iPadOS
-    let anc = dom.rmPreviewWrap.parentElement;
-    while (anc && anc !== dom.remoteApp) {
+    const padVisible = !!(dom.rmPadPanel && !dom.rmPadPanel.classList.contains('hidden'));
+    const noteVisible = !!(dom.rmNotePanel && !dom.rmNotePanel.classList.contains('hidden'));
+    const activePanel = padVisible ? dom.rmPadPanel : (noteVisible ? dom.rmNotePanel : null);
+    const activeInner = padVisible ? dom.rmTouchpad : (noteVisible ? dom.rmNotePanel : null);
+
+    // Ensure wrappers shrink cleanly on iPadOS WebKit
+    const trackAncestor = (anc) => {
+      if (!anc || anc === dom.remoteApp) return;
       if (!remoteModifiedAncestors.some((x) => x.el === anc)) {
         remoteModifiedAncestors.push({
           el: anc,
@@ -1542,50 +1899,92 @@
           overflow: anc.style.overflow
         });
       }
-      const st = getComputedStyle(anc);
       anc.style.minHeight = '0';
+      anc.style.minWidth = '0';
       anc.style.boxSizing = 'border-box';
-      if (st.display.includes('flex')) {
-        if (st.flexDirection.startsWith('column')) {
-          anc.style.flex = '1 1 0%';
-          anc.style.overflow = 'hidden';
-        } else {
-          anc.style.minWidth = '0';
-        }
+      const st = getComputedStyle(anc);
+      if (st.display.includes('flex') && st.flexDirection.startsWith('column')) {
+        anc.style.overflow = 'visible';
       }
+    };
+    let anc = dom.rmPreviewWrap.parentElement;
+    while (anc && anc !== dom.remoteApp) {
+      trackAncestor(anc);
       anc = anc.parentElement;
     }
-
-    const wrapParent = dom.rmPreviewWrap.parentElement;
-    const pStyle = wrapParent ? getComputedStyle(wrapParent) : null;
-    const isColFlex = !!(pStyle && pStyle.display.includes('flex') && pStyle.flexDirection.startsWith('column'));
-    const isGrid = !!(pStyle && pStyle.display.includes('grid'));
-
-    const previewMin = Math.max(120, Math.round(vh * 0.24));
-    const previewMax = Math.max(220, Math.round(vh * 0.56));
-    if (isColFlex) {
-      dom.rmPreviewWrap.style.flex = '1 1 0%';
-      dom.rmPreviewWrap.style.height = 'auto';
-      dom.rmPreviewWrap.style.minHeight = `${previewMin}px`;
-      dom.rmPreviewWrap.style.maxHeight = `${previewMax}px`;
-    } else if (isGrid) {
-      dom.rmPreviewWrap.style.height = '100%';
-      dom.rmPreviewWrap.style.minHeight = `${previewMin}px`;
-      dom.rmPreviewWrap.style.maxHeight = `${previewMax}px`;
-    } else {
-      dom.rmPreviewWrap.style.height = `${Math.round(vh * 0.42)}px`;
-      dom.rmPreviewWrap.style.minHeight = `${previewMin}px`;
-      dom.rmPreviewWrap.style.maxHeight = `${previewMax}px`;
-    }
-
-    if (dom.rmPadPanel) {
-      dom.rmPadPanel.style.maxHeight = `${Math.max(110, Math.round(vh * 0.24))}px`;
-    }
     if (dom.rmTouchpad) {
-      dom.rmTouchpad.style.maxHeight = `${Math.max(90, Math.round(vh * 0.18))}px`;
+      anc = dom.rmTouchpad.parentElement;
+      while (anc && anc !== dom.remoteApp) {
+        trackAncestor(anc);
+        anc = anc.parentElement;
+      }
+    }
+
+    if (padVisible && dom.rmPadPanel && dom.rmTouchpad) {
+      lastPadExtraH = measureOtherHeight(dom.rmPadPanel, new Set([dom.rmTouchpad]), true);
+    }
+
+    // Detect if Preview and Panel are placed side-by-side or stacked vertically
+    let isSideBySide = false;
+    if (activePanel) {
+      const lca = findLowestCommonAncestor(dom.rmPreviewWrap, activePanel, dom.remoteApp);
+      const lcs = getComputedStyle(lca);
+      let branchA = dom.rmPreviewWrap;
+      while (branchA && branchA.parentElement !== lca) branchA = branchA.parentElement;
+      let branchB = activePanel;
+      while (branchB && branchB.parentElement !== lca) branchB = branchB.parentElement;
+      if (branchA && branchB && branchA !== branchB) {
+        const isRow = lcs.display.includes('flex') && !lcs.flexDirection.startsWith('column') && lcs.flexWrap !== 'wrap';
+        const isCols = lcs.display.includes('grid') && lcs.gridTemplateColumns.trim().split(/\s+/).length > 1;
+        const ra = branchA.getBoundingClientRect();
+        const rb = branchB.getBoundingClientRect();
+        const visuallySideBySide = Math.abs(ra.top - rb.top) < 24 && Math.abs(ra.left - rb.left) > 40;
+        isSideBySide = isRow || isCols || visuallySideBySide;
+      }
+    }
+
+    const skipSet = new Set([dom.rmPreviewWrap]);
+    if (activeInner) skipSet.add(activeInner);
+    const measuredChromeH = measureOtherHeight(dom.remoteApp, skipSet, true);
+    const extraNoteComp = (!padVisible && noteVisible) ? lastPadExtraH : 0;
+    const chromeH = measuredChromeH + (padVisible ? 0 : extraNoteComp);
+
+    const previewParentW = getInnerWidth(dom.rmPreviewWrap.parentElement);
+    const padParentW = (padVisible && dom.rmPadPanel) ? getInnerWidth(dom.rmPadPanel) : previewParentW;
+    const availW = Math.max(180, Math.floor(Math.min(previewParentW || window.innerWidth, padParentW || window.innerWidth)));
+
+    const availH = isSideBySide
+      ? Math.max(120, Math.floor(vh - chromeH - 8))
+      : Math.max(96, Math.floor((vh - chromeH - 8) / 2));
+
+    const aspect = (Number.isFinite(lastSlideAspect) && lastSlideAspect > 0.25 && lastSlideAspect < 5)
+      ? lastSlideAspect
+      : (16 / 9);
+
+    let boxW = availW;
+    let boxH = Math.round(boxW / aspect);
+    if (boxH > availH) {
+      boxH = availH;
+      boxW = Math.round(boxH * aspect);
+    }
+    boxW = Math.max(120, Math.min(availW, boxW));
+    boxH = Math.max(80, Math.min(availH, boxH));
+
+    // Exact 1:1 matching dimensions on Preview & Touchpad
+    applyExactBoxSize(dom.rmPreviewWrap, boxW, boxH);
+    if (dom.rmTouchpad) {
+      applyExactBoxSize(dom.rmTouchpad, boxW, boxH);
+    }
+    if (dom.rmPadPanel) {
+      dom.rmPadPanel.style.setProperty('max-height', 'none', 'important');
+      dom.rmPadPanel.style.setProperty('height', 'auto', 'important');
+      dom.rmPadPanel.style.setProperty('flex', '0 0 auto', 'important');
     }
     if (dom.rmNotePanel) {
-      dom.rmNotePanel.style.maxHeight = `${Math.max(110, Math.round(vh * 0.26))}px`;
+      dom.rmNotePanel.style.setProperty('height', `${Math.max(boxH, Math.round(boxH + lastPadExtraH))}px`, 'important');
+      dom.rmNotePanel.style.setProperty('max-height', `${Math.max(boxH, Math.round(boxH + lastPadExtraH))}px`, 'important');
+      dom.rmNotePanel.style.setProperty('min-height', `${boxH}px`, 'important');
+      dom.rmNotePanel.style.setProperty('flex', '0 0 auto', 'important');
     }
 
     if (window.scrollY > 0 || document.documentElement.scrollTop > 0) {
@@ -1606,15 +2005,11 @@
       dom.remoteApp.style.height = '';
       dom.remoteApp.style.maxHeight = '';
     }
-    if (dom.rmPreviewWrap) {
-      dom.rmPreviewWrap.style.flex = '';
-      dom.rmPreviewWrap.style.height = '';
-      dom.rmPreviewWrap.style.minHeight = '';
-      dom.rmPreviewWrap.style.maxHeight = '';
-    }
-    if (dom.rmPadPanel) dom.rmPadPanel.style.maxHeight = '';
-    if (dom.rmTouchpad) dom.rmTouchpad.style.maxHeight = '';
-    if (dom.rmNotePanel) dom.rmNotePanel.style.maxHeight = '';
+    const resetProps = ['width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'flex'];
+    [dom.rmPreviewWrap, dom.rmTouchpad, dom.rmPadPanel, dom.rmNotePanel].forEach((el) => {
+      if (!el) return;
+      resetProps.forEach((prop) => el.style.removeProperty(prop));
+    });
   }
 
   function enterRemoteMode(prefillCode) {
@@ -1624,7 +2019,7 @@
     remoteFixActive = true;
     applyRemoteLayoutFix();
     requestAnimationFrame(applyRemoteLayoutFix);
-    setTimeout(applyRemoteLayoutFix, 140);
+    setTimeout(applyRemoteLayoutFix, 160);
 
     if (prefillCode) {
       dom.rmJoinInput.value = prefillCode.toUpperCase();
@@ -1655,7 +2050,7 @@
 
   function sendRemote(msg) {
     const c = state.remoteClient.conn;
-    if (c && c.open) c.send({ ...msg, target: state.remoteTarget });
+    safeSendConn(c, { ...msg, target: msg.target || state.remoteTarget });
   }
 
   function applyRemotePreviewTransform() {
@@ -1689,6 +2084,38 @@
     dom.rmPanHint.classList.toggle('hidden', rc.zoom <= 1.01);
   }
 
+  function applyRemoteMetaToUi(msg) {
+    const rc = state.remoteClient;
+    rc.page = msg.page || 0;
+    rc.total = msg.total || 0;
+    rc.zoom = Number.isFinite(msg.zoom)
+      ? (Math.abs(msg.zoom - 1) < 0.01 ? 1 : clamp(msg.zoom, 1, 4))
+      : 1;
+    const maxPan = Math.max(0, (rc.zoom - 1) / 2);
+    rc.panX = rc.zoom === 1 ? 0 : clamp(msg.panX || 0, -maxPan, maxPan);
+    rc.panY = rc.zoom === 1 ? 0 : clamp(msg.panY || 0, -maxPan, maxPan);
+    rc.locked = !!msg.locked;
+    rc.black = !!msg.black;
+
+    dom.rmPageInfo.textContent = rc.total > 0 ? `${rc.page} / ${rc.total}` : '0 / 0';
+    dom.rmBadge.classList.toggle('hidden', !rc.locked);
+    dom.rmLock.classList.toggle('is-active', rc.locked);
+    dom.rmBlack.classList.toggle('is-active', rc.black);
+    const note = msg.note || '';
+    dom.rmNoteText.textContent = note || 'ไม่มีโน้ตสำหรับหน้านี้';
+    dom.rmNoteDot.classList.toggle('hidden', !note.trim());
+    applyRemotePreviewTransform();
+  }
+
+  function scheduleRemotePullRetry(displayId, pageKey) {
+    clearTimeout(remoteRetryTimer);
+    remoteRetryTimer = setTimeout(() => {
+      if (state.remoteClient.shownKey !== pageKey && state.remoteClient.conn?.open) {
+        sendRemote({ type: 'REQUEST_PREVIEW', target: displayId });
+      }
+    }, 1200);
+  }
+
   async function connectRemoteClient(code) {
     const room = (code || '').trim().toUpperCase();
     if (room.length < 4) {
@@ -1698,6 +2125,8 @@
     dom.rmJoinError.textContent = '';
     dom.rmRoomStatus.textContent = 'กำลังเชื่อมต่อ...';
     dom.rmRoomStatus.classList.remove('ok');
+    state.remoteClient.lastSeq = 0;
+    state.remoteClient.shownKey = '';
 
     try {
       const PeerLib = await waitForGlobal('Peer');
@@ -1717,54 +2146,78 @@
           applyRemoteLayoutFix();
         });
         conn.on('data', (msg) => {
+          if (!msg || !msg.type) return;
+          const rc = state.remoteClient;
+
           if (msg.type === 'META') {
-            state.remoteClient.displays = msg.displays || ['A', 'B'];
-            if (!state.remoteTarget || (!state.remoteClient.displays.includes(state.remoteTarget) && state.remoteTarget !== 'ALL')) {
-              state.remoteTarget = state.remoteClient.displays[0] || 'A';
+            rc.displays = msg.displays || ['A', 'B'];
+            if (!state.remoteTarget || (!rc.displays.includes(state.remoteTarget) && state.remoteTarget !== 'ALL')) {
+              state.remoteTarget = rc.displays[0] || 'A';
             }
             renderRemoteTargets();
             applyRemoteLayoutFix();
-          } else if (msg.type === 'PREVIEW') {
-            const rc = state.remoteClient;
-            rc.page = msg.page || 0;
-            rc.total = msg.total || 0;
-            rc.zoom = Number.isFinite(msg.zoom)
-              ? (Math.abs(msg.zoom - 1) < 0.01 ? 1 : clamp(msg.zoom, 1, 4))
-              : 1;
-            const maxPan = Math.max(0, (rc.zoom - 1) / 2);
-            rc.panX = rc.zoom === 1 ? 0 : clamp(msg.panX || 0, -maxPan, maxPan);
-            rc.panY = rc.zoom === 1 ? 0 : clamp(msg.panY || 0, -maxPan, maxPan);
-            rc.locked = !!msg.locked;
-            rc.black = !!msg.black;
+          } else if (msg.type === 'PREVIEW_META') {
+            if (typeof msg.seq === 'number' && msg.seq < rc.lastSeq) return;
+            if (typeof msg.seq === 'number') rc.lastSeq = msg.seq;
+            applyRemoteMetaToUi(msg);
 
-            dom.rmPageInfo.textContent = rc.total > 0 ? `${rc.page} / ${rc.total}` : '0 / 0';
-            dom.rmBadge.classList.toggle('hidden', !rc.locked);
-            dom.rmLock.classList.toggle('is-active', rc.locked);
-            dom.rmBlack.classList.toggle('is-active', rc.black);
-            const note = msg.note || '';
-            dom.rmNoteText.textContent = note || 'ไม่มีโน้ตสำหรับหน้านี้';
-            dom.rmNoteDot.classList.toggle('hidden', !note.trim());
+            if ((msg.total || 0) === 0) {
+              clearTimeout(remoteRetryTimer);
+              rc.shownKey = '';
+              dom.rmPreviewImg.classList.add('hidden');
+              dom.rmPreviewEmpty.classList.remove('hidden');
+            } else {
+              const expectKey = `${msg.displayId}:${msg.page}`;
+              if (rc.shownKey !== expectKey) {
+                scheduleRemotePullRetry(msg.displayId, expectKey);
+              }
+            }
+          } else if (msg.type === 'PREVIEW') {
+            if (typeof msg.seq === 'number' && msg.seq < rc.lastSeq) return;
+            if (typeof msg.seq === 'number') rc.lastSeq = msg.seq;
+            applyRemoteMetaToUi(msg);
 
             if (msg.dataUrl) {
+              clearTimeout(remoteRetryTimer);
+              rc.shownKey = `${msg.displayId}:${msg.page}`;
               dom.rmPreviewImg.onload = () => {
-                applyRemoteLayoutFix();
+                const nw = dom.rmPreviewImg.naturalWidth;
+                const nh = dom.rmPreviewImg.naturalHeight;
+                if (nw > 0 && nh > 0) {
+                  const newAspect = nw / nh;
+                  if (Math.abs(newAspect - lastSlideAspect) > 0.015) {
+                    lastSlideAspect = newAspect;
+                    applyRemoteLayoutFix();
+                  }
+                }
                 applyRemotePreviewTransform();
               };
               dom.rmPreviewImg.classList.remove('hidden');
               dom.rmPreviewEmpty.classList.add('hidden');
               dom.rmPreviewImg.src = msg.dataUrl;
               if (dom.rmPreviewImg.complete && dom.rmPreviewImg.naturalWidth > 0) {
-                applyRemoteLayoutFix();
+                const newAspect = dom.rmPreviewImg.naturalWidth / dom.rmPreviewImg.naturalHeight;
+                if (Math.abs(newAspect - lastSlideAspect) > 0.015) {
+                  lastSlideAspect = newAspect;
+                  applyRemoteLayoutFix();
+                }
                 applyRemotePreviewTransform();
               }
-            } else {
+            } else if ((msg.total || 0) === 0) {
+              clearTimeout(remoteRetryTimer);
+              rc.shownKey = '';
               dom.rmPreviewImg.classList.add('hidden');
               dom.rmPreviewEmpty.classList.remove('hidden');
             }
           }
         });
         conn.on('close', () => {
+          clearTimeout(remoteRetryTimer);
           dom.rmRoomStatus.textContent = 'การเชื่อมต่อหลุด';
+          dom.rmRoomStatus.classList.remove('ok');
+        });
+        conn.on('error', () => {
+          dom.rmRoomStatus.textContent = 'ส่งข้อมูลขัดข้อง';
           dom.rmRoomStatus.classList.remove('ok');
         });
       });
@@ -1782,6 +2235,7 @@
     const buzz = () => navigator.vibrate?.(12);
     dom.rmJoinBtn.addEventListener('click', () => connectRemoteClient(dom.rmJoinInput.value));
     dom.rmBackToHost.addEventListener('click', () => {
+      clearTimeout(remoteRetryTimer);
       clearRemoteLayoutFix();
       dom.remoteApp.classList.add('hidden');
       dom.desktopApp.classList.remove('hidden');
@@ -1822,7 +2276,7 @@
       applyRemoteLayoutFix();
     });
 
-    // Keep iPad viewport and preview centered across rotation & Safari toolbar changes
+    // Keep Preview & Touchpad matched 1:1 across rotation, Safari bar collapse, and resume
     window.addEventListener('resize', () => {
       if (remoteFixActive) applyRemoteLayoutFix();
     });
@@ -1839,29 +2293,48 @@
         if (remoteFixActive) applyRemoteLayoutFix();
       });
     }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && remoteFixActive && state.remoteClient.conn?.open) {
+        sendRemote({ type: 'REQUEST_PREVIEW', target: state.remoteTarget });
+      }
+    });
 
-    // Touchpad laser
+    // Touchpad laser (1:1 coordinates matching Preview slide box)
+    let padActive = false;
     let lastPadTs = 0;
     const handlePad = (e) => {
-      const t = e.touches ? e.touches[0] : e;
-      if (!t) return;
       const box = dom.rmTouchpad.getBoundingClientRect();
-      const x = clamp((t.clientX - box.left) / box.width, 0, 1);
-      const y = clamp((t.clientY - box.top) / box.height, 0, 1);
+      if (box.width < 1 || box.height < 1) return;
+      const x = clamp((e.clientX - box.left) / box.width, 0, 1);
+      const y = clamp((e.clientY - box.top) / box.height, 0, 1);
       dom.rmLaserDot.style.left = `${x * 100}%`;
       dom.rmLaserDot.style.top = `${y * 100}%`;
       dom.rmLaserDot.classList.remove('hidden');
       const now = Date.now();
-      if (now - lastPadTs > 32) {
+      if (now - lastPadTs > 28) {
         lastPadTs = now;
         sendRemote({ type: 'LASER', active: true, x, y });
       }
     };
-    dom.rmTouchpad.addEventListener('pointerdown', (e) => { dom.rmTouchpad.setPointerCapture?.(e.pointerId); handlePad(e); });
-    dom.rmTouchpad.addEventListener('pointermove', (e) => { if (e.buttons || e.pointerType === 'touch') handlePad(e); });
-    const endPad = () => { dom.rmLaserDot.classList.add('hidden'); sendRemote({ type: 'LASER', active: false }); };
+    dom.rmTouchpad.addEventListener('pointerdown', (e) => {
+      padActive = true;
+      dom.rmTouchpad.setPointerCapture?.(e.pointerId);
+      handlePad(e);
+    });
+    dom.rmTouchpad.addEventListener('pointermove', (e) => {
+      if (!padActive && !e.buttons) return;
+      handlePad(e);
+    });
+    const endPad = () => {
+      if (!padActive) return;
+      padActive = false;
+      dom.rmLaserDot.classList.add('hidden');
+      sendRemote({ type: 'LASER', active: false });
+    };
     dom.rmTouchpad.addEventListener('pointerup', endPad);
     dom.rmTouchpad.addEventListener('pointercancel', endPad);
+    dom.rmTouchpad.addEventListener('lostpointercapture', endPad);
+    dom.rmTouchpad.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
 
     // Preview swipe (at 100%) + Drag-to-pan (at >100%) + Pinch-to-zoom + Double-tap
     let panStart = null;
@@ -1966,7 +2439,6 @@
       e.target.value = '';
     });
 
-    // Drag & drop PDF files onto stage
     dom.stageWrap.addEventListener('dragover', (e) => {
       e.preventDefault();
       dom.dropHint.classList.remove('hidden');
@@ -2018,7 +2490,6 @@
     });
     dom.btnEnterRemote.addEventListener('click', () => enterRemoteMode(''));
 
-    // Main stage controls
     dom.btnPrev.addEventListener('click', () => stepDisplay(getActiveDisplay(), -1));
     dom.btnNext.addEventListener('click', () => stepDisplay(getActiveDisplay(), 1));
     dom.btnZoomOut.addEventListener('click', () => { const d = getActiveDisplay(); setZoomAt(d, d.zoom - 0.25, undefined, undefined, dom.stageWrap, stageRect, stageOrig); });
@@ -2058,7 +2529,10 @@
       dom.fsModal.focus();
       requestAnimationFrame(renderFullscreenStage);
     });
-    dom.fsClose.addEventListener('click', () => dom.fsModal.classList.add('hidden'));
+    dom.fsClose.addEventListener('click', () => {
+      dom.fsModal.classList.add('hidden');
+      renderMainStage();
+    });
     dom.fsPrev.addEventListener('click', () => stepDisplay(getActiveDisplay(), -1));
     dom.fsNext.addEventListener('click', () => stepDisplay(getActiveDisplay(), 1));
     dom.fsZoomOut.addEventListener('click', () => { const d = getActiveDisplay(); setZoomAt(d, d.zoom - 0.25, undefined, undefined, dom.fsWrap, fsRect, fsOrig); });
@@ -2080,7 +2554,7 @@
       if (!key) return;
       state.notes[key] = dom.noteInput.value;
       saveNotes();
-      scheduleRemotePreview(d.id);
+      scheduleNoteSync(d.id);
     });
 
     dom.btnTimerToggle.addEventListener('click', () => {
@@ -2105,7 +2579,6 @@
       dom.btnTimerToggle.textContent = 'เริ่ม';
     });
 
-    // Global keyboard shortcuts (e.code works on Thai keyboard)
     window.addEventListener('keydown', (e) => {
       if (!dom.remoteApp.classList.contains('hidden')) return;
       if (e.target.closest('input, textarea, select')) return;
@@ -2117,9 +2590,11 @@
         return;
       }
       if (e.code === 'Escape') {
+        const wasFsOpen = !dom.fsModal.classList.contains('hidden');
         dom.fsModal.classList.add('hidden');
         dom.sorterModal.classList.add('hidden');
         dom.mobileModal.classList.add('hidden');
+        if (wasFsOpen) renderMainStage();
         return;
       }
       if (e.code === 'ArrowRight' || e.code === 'Space' || e.code === 'PageDown') {
@@ -2159,12 +2634,16 @@
     bindStagePointers(dom.fsWrap, dom.fsOverlayCanvas, dom.fsBaseCanvas, () => fsRect, () => fsOrig, true);
 
     if ('ResizeObserver' in window) {
-      new ResizeObserver(() => renderMainStage()).observe(dom.stageWrap);
       new ResizeObserver(() => {
-        if (!dom.fsModal.classList.contains('hidden')) renderFullscreenStage();
+        if (!remoteFixActive) renderMainStage();
+      }).observe(dom.stageWrap);
+      new ResizeObserver(() => {
+        if (!remoteFixActive && !dom.fsModal.classList.contains('hidden')) renderFullscreenStage();
       }).observe(dom.fsWrap);
     }
-    window.addEventListener('resize', () => renderMainStage());
+    window.addEventListener('resize', () => {
+      if (!remoteFixActive) renderMainStage();
+    });
   }
 
   // ================= INIT =================
