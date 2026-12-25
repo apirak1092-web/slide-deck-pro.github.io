@@ -135,7 +135,7 @@
     roomCode: genRoomCode(),
     peerHost: null,
     remoteConns: new Set(),
-    remoteTarget: 'A',
+    remoteTarget: 'SPLIT', // 'SPLIT' (A top / B bottom) | 'A' | 'B' | ... | 'ALL'
     remoteClient: {
       peer: null,
       conn: null,
@@ -148,7 +148,8 @@
       total: 0,
       displays: ['A', 'B'],
       shownKey: '',
-      lastSeq: 0
+      lastSeq: 0,
+      panes: {} // displayId -> { page, total, zoom, panX, panY, locked, black, note, dataUrl, shownKey, lastSeq, aspect, laserMode }
     }
   };
 
@@ -157,6 +158,10 @@
   const popWins = new Map(); // displayId -> Window
   const onlineProjectors = new Set();
   const remotePreviewCache = new Map(); // `${deckId}:${page}` -> dataUrl (<= 160 KB)
+  const remoteFallbackTimers = new Map(); // displayId -> timeoutId
+  const remoteRetryTimers = new Map(); // displayId -> timeoutId
+  const remoteRenderQueue = new Map(); // displayId -> { displayId, seq, targetConn }
+  const splitPaneEls = new Map(); // displayId -> refs inside #rmSplitView
 
   const remoteEncCanvas = document.createElement('canvas'); // PDF.js render canvas for remote preview
   const remoteOutCanvas = document.createElement('canvas'); // Crop/resize JPEG encoder canvas
@@ -174,8 +179,6 @@
   let nextTask = null;
   let nextGen = 0;
   let noteSyncTimer = null;
-  let remoteFallbackTimer = null;
-  let remoteRetryTimer = null;
   let wheelTimer = null;
   let toastTimer = null;
   let thumbQueue = [];
@@ -183,10 +186,11 @@
 
   let remotePreviewSeq = 0;
   let remoteRenderBusy = false;
-  let remoteRenderQueued = null;
 
   let remoteFixActive = false;
   let remoteModifiedAncestors = [];
+  let splitViewEl = null;
+  let splitHostContainer = null;
   let lastSlideAspect = 16 / 9;
   let lastPadExtraH = 16;
 
@@ -478,28 +482,28 @@
             d.zoom = clamp(p.zoom || 1, 1, 4);
             d.panX = d.zoom <= 1.005 ? 0 : (p.panX || 0);
             d.panY = d.zoom <= 1.005 ? 0 : (p.panY || 0);
-            onDisplayChanged(d);
+            onDisplayChanged(d, true, true);
             break;
           case 'SET_PAN':
             if (p.deckId && p.deckId !== d.deckId) break;
             if (typeof p.page === 'number' && p.page !== d.page) break;
             d.panX = p.panX || 0;
             d.panY = p.panY || 0;
-            onDisplayChanged(d);
+            onDisplayChanged(d, true, true);
             break;
           case 'TOGGLE_LOCK':
             d.locked = !d.locked;
-            onDisplayChanged(d, false);
+            onDisplayChanged(d, false, true);
             break;
           case 'TOGGLE_BLACK':
             d.black = !d.black;
             if (d.black) d.white = false;
-            onDisplayChanged(d, false);
+            onDisplayChanged(d, false, true);
             break;
           case 'TOGGLE_WHITE':
             d.white = !d.white;
             if (d.white) d.black = false;
-            onDisplayChanged(d, false);
+            onDisplayChanged(d, false, true);
             break;
         }
       }
@@ -619,7 +623,7 @@
     display.zoom = 1;
     display.panX = 0;
     display.panY = 0;
-    onDisplayChanged(display);
+    onDisplayChanged(display, true, true);
     if (display.id === state.activeDisplayId) renderSlidePlaylist();
     renderDeckList();
     renderDisplayCards();
@@ -712,7 +716,7 @@
     const d = getActiveDisplay();
     if (!d || d.deckId !== info.deckId || d.page !== info.pageNum) return;
     if (Math.abs(info.zoom - 1) >= 0.01) return;
-    if (state.remoteTarget !== 'ALL' && state.remoteTarget !== d.id) return;
+    if (state.remoteTarget !== 'SPLIT' && state.remoteTarget !== 'ALL' && state.remoteTarget !== d.id) return;
 
     const key = `${info.deckId}:${info.pageNum}`;
     let dataUrl = remotePreviewCache.get(key) || null;
@@ -721,7 +725,11 @@
       if (dataUrl) setRemotePreviewCache(key, dataUrl);
     }
     if (!dataUrl) return;
-    clearTimeout(remoteFallbackTimer);
+    const fb = remoteFallbackTimers.get(d.id);
+    if (fb) {
+      clearTimeout(fb);
+      remoteFallbackTimers.delete(d.id);
+    }
     sendRemotePayload(d, dataUrl, ++remotePreviewSeq, null);
   }
 
@@ -806,7 +814,6 @@
 
     const doc = deck ? pdfDocs.get(deck.id) : null;
 
-    // Avoid concurrent page.render() on the same PDFPageProxy when Fullscreen modal is open
     if (!dom.fsModal.classList.contains('hidden')) {
       renderFullscreenStage();
       renderNextPreview(d, doc);
@@ -1010,7 +1017,7 @@
         cur.zoom = 1;
         cur.panX = 0;
         cur.panY = 0;
-        onDisplayChanged(cur);
+        onDisplayChanged(cur, true, true);
       });
       dom.slideList.appendChild(row);
       enqueueThumb(c, doc, p, 160);
@@ -1066,7 +1073,7 @@
       if (scSel) scSel.addEventListener('change', (e) => { d.screenIndex = e.target.value; });
       card.querySelector('.dc-lock').addEventListener('click', () => {
         d.locked = !d.locked;
-        onDisplayChanged(d, false);
+        onDisplayChanged(d, false, true);
       });
       card.querySelector('.dc-pop').addEventListener('click', () => openProjector(d));
       card.querySelector('.dc-prev').addEventListener('click', () => stepDisplay(d, -1));
@@ -1094,7 +1101,7 @@
       }
       renderSlidePlaylist();
     }
-    if (forcePushRemote || d.id === state.remoteTarget || state.remoteTarget === 'ALL') {
+    if (forcePushRemote || state.remoteTarget === 'SPLIT' || state.remoteTarget === 'ALL' || d.id === state.remoteTarget) {
       pushRemoteUpdateImmediate(d.id, reRenderStage);
     }
   }
@@ -1102,7 +1109,7 @@
   function refreshActiveViews() {
     renderMainStage();
     state.displays.forEach((d) => syncProjector(d));
-    pushRemoteUpdateImmediate(state.remoteTarget, true);
+    pushAllDisplaysToRemote(true, null);
   }
 
   function stepDisplay(d, delta) {
@@ -1128,7 +1135,7 @@
       d.zoom = z;
       d.panX = 0;
       d.panY = 0;
-      onDisplayChanged(d);
+      onDisplayChanged(d, true, true);
       return;
     }
     const stageW = Math.max(1, wrapEl.clientWidth);
@@ -1165,7 +1172,7 @@
     clearTimeout(wheelTimer);
     wheelTimer = setTimeout(() => {
       if (d.deckId === targetDeckId && d.page === targetPage) {
-        onDisplayChanged(d);
+        onDisplayChanged(d, true, true);
       }
     }, 45);
   }
@@ -1324,7 +1331,7 @@
       if (draggingPan) {
         draggingPan = null;
         wrapEl.classList.remove('panning');
-        onDisplayChanged(d);
+        onDisplayChanged(d, true, true);
       }
     }
     wrapEl.addEventListener('pointerup', finishPointer);
@@ -1419,7 +1426,7 @@
         conn.on('open', () => {
           dom.peerStatusText.textContent = `มือถือเชื่อมต่อแล้ว (${state.remoteConns.size})`;
           sendHostMeta(conn);
-          pushRemoteUpdateImmediate(state.remoteTarget, true, conn);
+          pushAllDisplaysToRemote(true, conn);
         });
         conn.on('data', (data) => handleRemoteCmd(data, conn));
         conn.on('close', () => {
@@ -1476,14 +1483,32 @@
     broadcastToRemotes(msg, targetConn);
   }
 
-  // Two-phase push: updates page counter/lock/notes at 0ms, then pushes compact <=160KB JPEG
+  function pushAllDisplaysToRemote(needImage = true, targetConn = null) {
+    if (!state.remoteConns.size && !targetConn) return;
+    for (const d of state.displays) {
+      pushRemoteUpdateImmediate(d.id, needImage, targetConn);
+    }
+  }
+
+  // Two-phase push per display: updates page counter/lock/notes at 0ms, then pushes compact <=160KB JPEG
   function pushRemoteUpdateImmediate(displayId, needImage = true, targetConn = null) {
     if (!state.remoteConns.size && !targetConn) return;
-    const d = getDisplayById(displayId === 'ALL' ? state.activeDisplayId : displayId) || getActiveDisplay();
+    if (displayId === 'SPLIT' || displayId === 'ALL') {
+      pushAllDisplaysToRemote(needImage, targetConn);
+      return;
+    }
+
+    const d = getDisplayById(displayId) || getActiveDisplay();
     if (!d) return;
 
     const seq = ++remotePreviewSeq;
     const deck = getDeckById(d.deckId);
+    const existingFb = remoteFallbackTimers.get(d.id);
+    if (existingFb) {
+      clearTimeout(existingFb);
+      remoteFallbackTimers.delete(d.id);
+    }
+
     if (!deck) {
       sendRemotePayload(d, null, seq, targetConn);
       return;
@@ -1492,7 +1517,6 @@
     const key = `${d.deckId}:${d.page}`;
     const cached = remotePreviewCache.get(key);
     if (cached) {
-      clearTimeout(remoteFallbackTimer);
       sendRemotePayload(d, cached, seq, targetConn);
       return;
     }
@@ -1503,7 +1527,6 @@
     if (!needImage) return;
 
     // Phase 2: render directly if tab is hidden (covered by Fullscreen projector) or inactive display
-    clearTimeout(remoteFallbackTimer);
     const wrapEl = dom.fsModal.classList.contains('hidden') ? dom.stageWrap : dom.fsWrap;
     const mustRenderDirect =
       document.hidden ||
@@ -1515,13 +1538,15 @@
     if (mustRenderDirect) {
       queueRemoteRender(d.id, seq, targetConn);
     } else {
-      remoteFallbackTimer = setTimeout(() => {
+      const tid = setTimeout(() => {
+        remoteFallbackTimers.delete(d.id);
         if (!remotePreviewCache.has(key)) {
           queueRemoteRender(d.id, seq, targetConn);
         } else {
           sendRemotePayload(d, remotePreviewCache.get(key), ++remotePreviewSeq, targetConn);
         }
       }, 180);
+      remoteFallbackTimers.set(d.id, tid);
     }
   }
 
@@ -1539,16 +1564,17 @@
   }
 
   function queueRemoteRender(displayId, seq, targetConn = null) {
-    remoteRenderQueued = { displayId, seq, targetConn };
+    remoteRenderQueue.set(displayId, { displayId, seq, targetConn });
     if (remoteRenderBusy) return;
     pumpRemoteRender();
   }
 
   async function pumpRemoteRender() {
     remoteRenderBusy = true;
-    while (remoteRenderQueued) {
-      const job = remoteRenderQueued;
-      remoteRenderQueued = null;
+    while (remoteRenderQueue.size > 0) {
+      const nextKey = remoteRenderQueue.keys().next().value;
+      const job = remoteRenderQueue.get(nextKey);
+      remoteRenderQueue.delete(nextKey);
       await renderRemoteSlideNow(job.displayId, job.seq, job.targetConn, 0);
     }
     remoteRenderBusy = false;
@@ -1569,14 +1595,16 @@
     const doc = pdfDocs.get(d.deckId);
     if (!doc) return;
 
-    // Wait briefly if host is currently rendering on PDF.js to avoid concurrent PDFPageProxy conflicts
-    const activeHostTask = !dom.fsModal.classList.contains('hidden') ? fsTask : stageTask;
-    if (activeHostTask && activeHostTask.promise) {
-      await waitPromiseWithTimeout(activeHostTask.promise, 350);
-      const hitAfterWait = remotePreviewCache.get(key);
-      if (hitAfterWait) {
-        sendRemotePayload(d, hitAfterWait, Math.max(seq, remotePreviewSeq), targetConn);
-        return;
+    // Wait briefly if host is rendering the same active display on PDF.js to avoid conflicts
+    if (d.id === state.activeDisplayId) {
+      const activeHostTask = !dom.fsModal.classList.contains('hidden') ? fsTask : stageTask;
+      if (activeHostTask && activeHostTask.promise) {
+        await waitPromiseWithTimeout(activeHostTask.promise, 350);
+        const hitAfterWait = remotePreviewCache.get(key);
+        if (hitAfterWait) {
+          sendRemotePayload(d, hitAfterWait, Math.max(seq, remotePreviewSeq), targetConn);
+          return;
+        }
       }
     }
 
@@ -1622,20 +1650,20 @@
     if (!cmd || !cmd.type) return;
 
     if (cmd.type === 'SELECT_TARGET') {
-      state.remoteTarget = cmd.target === 'ALL' ? 'ALL' : (cmd.target || state.activeDisplayId);
+      state.remoteTarget = cmd.target || 'SPLIT';
       pushRemoteUpdateImmediate(state.remoteTarget, true, conn);
       return;
     }
 
     if (cmd.type === 'REQUEST_PREVIEW') {
-      const targetId = cmd.target === 'ALL' ? state.activeDisplayId : (cmd.target || state.remoteTarget);
+      const targetId = cmd.target || state.remoteTarget || 'SPLIT';
       pushRemoteUpdateImmediate(targetId, true, conn);
       return;
     }
 
-    const targets = cmd.target === 'ALL'
+    const targets = (cmd.target === 'ALL' || cmd.target === 'SPLIT')
       ? state.displays
-      : [getDisplayById(cmd.target || state.remoteTarget)].filter(Boolean);
+      : [getDisplayById(cmd.target || state.activeDisplayId)].filter(Boolean);
 
     targets.forEach((d) => {
       switch (cmd.type) {
@@ -1678,6 +1706,29 @@
   }
 
   // ================= MOBILE / TABLET REMOTE CLIENT =================
+  function ensurePaneState(displayId) {
+    const id = String(displayId || 'A');
+    if (!state.remoteClient.panes[id]) {
+      state.remoteClient.panes[id] = {
+        id,
+        page: 0,
+        total: 0,
+        zoom: 1,
+        panX: 0,
+        panY: 0,
+        locked: false,
+        black: false,
+        note: '',
+        dataUrl: null,
+        shownKey: '',
+        lastSeq: 0,
+        aspect: 16 / 9,
+        laserMode: false
+      };
+    }
+    return state.remoteClient.panes[id];
+  }
+
   function ensureRemoteStyle() {
     if (document.getElementById(REMOTE_STYLE_ID)) return;
     const style = document.createElement('style');
@@ -1694,12 +1745,282 @@
       body.mode-remote #remoteApp:not(.hidden) {
         box-sizing: border-box !important;
         width: 100% !important;
+        display: flex !important;
+        flex-direction: column !important;
         overflow-x: hidden !important;
         overflow-y: auto !important;
         -webkit-overflow-scrolling: touch;
         padding-top: env(safe-area-inset-top, 0px) !important;
         padding-bottom: env(safe-area-inset-bottom, 0px) !important;
       }
+      body.mode-remote #remoteApp.remote-split-mode {
+        overflow: hidden !important;
+      }
+      body.mode-remote #remoteApp.remote-split-mode .rm-single-only {
+        display: none !important;
+      }
+      body.mode-remote #rmSplitView {
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 0%;
+        min-height: 0;
+        width: 100%;
+        box-sizing: border-box;
+        gap: 8px;
+        padding: 6px 8px 8px;
+        overflow: hidden;
+      }
+      body.mode-remote #rmSplitView.hidden {
+        display: none !important;
+      }
+      body.mode-remote #rmSplitView.rm-split-scroll {
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      body.mode-remote .rm-pane {
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 0%;
+        min-height: 0;
+        background: #141417;
+        color: #f4f4f5;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 12px;
+        overflow: hidden;
+        box-sizing: border-box;
+      }
+      body.mode-remote #rmSplitView.rm-split-scroll .rm-pane {
+        flex: 0 0 auto;
+        min-height: 240px;
+        height: 48%;
+      }
+      body.mode-remote .rm-pane-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 5px 8px;
+        background: rgba(255, 255, 255, 0.04);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        flex: 0 0 auto;
+      }
+      body.mode-remote .rm-pane-title-group {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        font-size: 13px;
+      }
+      body.mode-remote .rm-pane-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: #3b82f6;
+        flex: 0 0 auto;
+      }
+      body.mode-remote .rm-pane[data-display="B"] .rm-pane-dot {
+        background: #10b981;
+      }
+      body.mode-remote .rm-pane[data-display="C"] .rm-pane-dot {
+        background: #f59e0b;
+      }
+      body.mode-remote .rm-pane-name {
+        font-weight: 700;
+        white-space: nowrap;
+      }
+      body.mode-remote .rm-pane-page {
+        font-size: 12px;
+        color: #a1a1aa;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      body.mode-remote .rm-pane-flag {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(245, 158, 11, 0.2);
+        color: #fbbf24;
+        white-space: nowrap;
+      }
+      body.mode-remote .rm-pane-flag.hidden {
+        display: none !important;
+      }
+      body.mode-remote .rm-pane-tools {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex: 0 0 auto;
+      }
+      body.mode-remote .rm-pane-preview {
+        position: relative;
+        flex: 1 1 0%;
+        min-height: 0;
+        width: 100%;
+        background: #09090b;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        touch-action: none;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      body.mode-remote .rm-pane-preview.laser-on {
+        box-shadow: inset 0 0 0 2px rgba(239, 68, 68, 0.85);
+        cursor: crosshair;
+      }
+      body.mode-remote .rm-pane-img {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        object-position: center center;
+        transform-origin: center center;
+        backface-visibility: hidden;
+        -webkit-backface-visibility: hidden;
+        pointer-events: none;
+      }
+      body.mode-remote .rm-pane-img.hidden {
+        display: none !important;
+      }
+      body.mode-remote .rm-pane-empty {
+        font-size: 12px;
+        color: #71717a;
+        text-align: center;
+        padding: 8px;
+        pointer-events: none;
+      }
+      body.mode-remote .rm-pane-empty.hidden {
+        display: none !important;
+      }
+      body.mode-remote .rm-pane-laser-dot {
+        position: absolute;
+        width: 16px;
+        height: 16px;
+        margin-left: -8px;
+        margin-top: -8px;
+        border-radius: 50%;
+        background: radial-gradient(circle, #ffffff 0%, #ef4444 45%, rgba(239, 68, 68, 0) 75%);
+        pointer-events: none;
+        z-index: 4;
+      }
+      body.mode-remote .rm-pane-laser-dot.hidden {
+        display: none !important;
+      }
+      body.mode-remote .rm-pane-hint {
+        position: absolute;
+        bottom: 6px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: rgba(0, 0, 0, 0.72);
+        color: #fff;
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        pointer-events: none;
+        z-index: 3;
+      }
+      body.mode-remote .rm-pane-hint.hidden {
+        display: none !important;
+      }
+      body.mode-remote .rm-pane-controls {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 6px 8px;
+        background: rgba(255, 255, 255, 0.03);
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        flex: 0 0 auto;
+      }
+      body.mode-remote .rm-pane-zoom {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex: 0 0 auto;
+      }
+      body.mode-remote .rm-pbtn {
+        appearance: none;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: #27272a;
+        color: #f4f4f5;
+        border-radius: 8px;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 5px 8px;
+        line-height: 1.1;
+        cursor: pointer;
+        touch-action: manipulation;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      body.mode-remote .rm-pbtn:active {
+        transform: scale(0.97);
+      }
+      body.mode-remote .rm-pbtn.is-active {
+        background: #ef4444;
+        border-color: #ef4444;
+        color: #ffffff;
+      }
+      body.mode-remote .rm-pbtn-lock.is-active {
+        background: #d97706;
+        border-color: #d97706;
+        color: #ffffff;
+      }
+      body.mode-remote .rm-pbtn-black.is-active {
+        background: #18181b;
+        border-color: #fbbf24;
+        color: #fbbf24;
+      }
+      body.mode-remote .rm-pbtn-nav {
+        flex: 1 1 0%;
+        min-height: 36px;
+        font-size: 13px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+      }
+      body.mode-remote .rm-pbtn-next {
+        background: #2563eb;
+        border-color: #2563eb;
+        color: #ffffff;
+      }
+      body.mode-remote .rm-pbtn-zout,
+      body.mode-remote .rm-pbtn-zin {
+        min-width: 30px;
+        min-height: 34px;
+        padding: 4px 6px;
+      }
+      body.mode-remote .rm-pbtn-zreset {
+        min-width: 44px;
+        min-height: 34px;
+        padding: 4px 6px;
+        font-variant-numeric: tabular-nums;
+      }
+      body.mode-remote #rmSplitView.rm-split-compact {
+        gap: 6px;
+        padding: 4px 6px 6px;
+      }
+      body.mode-remote #rmSplitView.rm-split-compact .rm-pane-head {
+        padding: 3px 6px;
+      }
+      body.mode-remote #rmSplitView.rm-split-compact .rm-pane-controls {
+        padding: 4px 6px;
+      }
+      body.mode-remote #rmSplitView.rm-split-compact .rm-pbtn-nav {
+        min-height: 32px;
+        font-size: 12px;
+      }
+      body.mode-remote #rmSplitView.rm-split-compact .rm-pbtn-zout,
+      body.mode-remote #rmSplitView.rm-split-compact .rm-pbtn-zin,
+      body.mode-remote #rmSplitView.rm-split-compact .rm-pbtn-zreset {
+        min-height: 30px;
+      }
+      /* Single-screen Remote Layout (Matched 1:1 Preview & Touchpad) */
       body.mode-remote #rmPreviewWrap {
         position: relative !important;
         box-sizing: border-box !important;
@@ -1772,6 +2093,434 @@
       }
     `;
     document.head.appendChild(style);
+  }
+
+  function findSplitHostContainer() {
+    if (!dom.remoteApp) return null;
+    let cur = dom.remoteApp;
+    for (let depth = 0; depth < 3; depth++) {
+      const kids = Array.from(cur.children).filter((el) => el !== splitViewEl);
+      if (kids.length === 1 && dom.rmPreviewWrap && kids[0].contains(dom.rmPreviewWrap) && dom.rmRoomStatus && kids[0].contains(dom.rmRoomStatus)) {
+        cur = kids[0];
+      } else {
+        break;
+      }
+    }
+    return cur;
+  }
+
+  function tagSingleOnlyChildren(container) {
+    if (!container) return;
+    Array.from(container.children).forEach((child) => {
+      if (child === splitViewEl) return;
+      const isJoin = child === dom.rmJoinBox || (dom.rmJoinBox && child.contains(dom.rmJoinBox));
+      const isHeader = child === dom.rmRoomStatus || (dom.rmRoomStatus && child.contains(dom.rmRoomStatus)) ||
+        child === dom.rmBackToHost || (dom.rmBackToHost && child.contains(dom.rmBackToHost));
+      const isTargets = child === dom.rmTargets || (dom.rmTargets && child.contains(dom.rmTargets));
+      const containsPreview = dom.rmPreviewWrap && (child === dom.rmPreviewWrap || child.contains(dom.rmPreviewWrap));
+
+      if ((isJoin || isHeader || isTargets) && !containsPreview) {
+        child.classList.remove('rm-single-only');
+      } else {
+        child.classList.add('rm-single-only');
+      }
+    });
+  }
+
+  function getFittedImageRect(wrapEl, imgEl) {
+    const box = wrapEl.getBoundingClientRect();
+    const natW = imgEl.naturalWidth || 16;
+    const natH = imgEl.naturalHeight || 9;
+    const scale = Math.min(box.width / natW, box.height / natH);
+    const fitW = natW * scale;
+    const fitH = natH * scale;
+    const offsetX = (box.width - fitW) / 2;
+    const offsetY = (box.height - fitH) / 2;
+    return { box, fitW, fitH, offsetX, offsetY };
+  }
+
+  function applyPaneTransform(id) {
+    const refs = splitPaneEls.get(id);
+    if (!refs) return;
+    const ps = ensurePaneState(id);
+    if (!Number.isFinite(ps.zoom) || ps.zoom <= 1.005) {
+      ps.zoom = 1;
+      ps.panX = 0;
+      ps.panY = 0;
+      refs.img.style.transform = '';
+      refs.btnZReset.textContent = '100%';
+      refs.hint.classList.add('hidden');
+      return;
+    }
+    const { fitW, fitH } = getFittedImageRect(refs.preview, refs.img);
+    const maxPan = Math.max(0, (ps.zoom - 1) / 2);
+    ps.panX = clamp(ps.panX || 0, -maxPan, maxPan);
+    ps.panY = clamp(ps.panY || 0, -maxPan, maxPan);
+    const tx = ps.panX * fitW;
+    const ty = ps.panY * fitH;
+    refs.img.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${ps.zoom})`;
+    refs.btnZReset.textContent = `${Math.round(ps.zoom * 100)}%`;
+    refs.hint.classList.toggle('hidden', ps.zoom <= 1.01);
+  }
+
+  function renderSplitPaneState(id) {
+    const refs = splitPaneEls.get(id);
+    if (!refs) return;
+    const ps = ensurePaneState(id);
+    refs.page.textContent = ps.total > 0 ? `${ps.page} / ${ps.total}` : '0 / 0';
+    refs.flagLock.classList.toggle('hidden', !ps.locked);
+    refs.flagBlack.classList.toggle('hidden', !ps.black);
+    refs.btnLock.classList.toggle('is-active', ps.locked);
+    refs.btnBlack.classList.toggle('is-active', ps.black);
+    refs.btnLaser.classList.toggle('is-active', ps.laserMode);
+    refs.preview.classList.toggle('laser-on', ps.laserMode);
+
+    if (ps.dataUrl && ps.total > 0) {
+      if (refs.img.dataset.srcKey !== `${ps.shownKey}:${ps.dataUrl.length}`) {
+        refs.img.dataset.srcKey = `${ps.shownKey}:${ps.dataUrl.length}`;
+        refs.img.onload = () => {
+          if (refs.img.naturalWidth > 0 && refs.img.naturalHeight > 0) {
+            ps.aspect = refs.img.naturalWidth / refs.img.naturalHeight;
+          }
+          applyPaneTransform(id);
+        };
+        refs.img.src = ps.dataUrl;
+      }
+      refs.img.classList.remove('hidden');
+      refs.empty.classList.add('hidden');
+    } else if (ps.total === 0) {
+      refs.img.classList.add('hidden');
+      refs.empty.classList.remove('hidden');
+    }
+    applyPaneTransform(id);
+  }
+
+  function buildSplitPanes() {
+    ensureRemoteStyle();
+    splitHostContainer = findSplitHostContainer();
+    if (!splitHostContainer) return;
+
+    if (!splitViewEl) {
+      splitViewEl = document.createElement('div');
+      splitViewEl.id = 'rmSplitView';
+      splitHostContainer.appendChild(splitViewEl);
+    } else if (splitViewEl.parentElement !== splitHostContainer) {
+      splitHostContainer.appendChild(splitViewEl);
+    }
+
+    tagSingleOnlyChildren(splitHostContainer);
+
+    const displays = (state.remoteClient.displays && state.remoteClient.displays.length)
+      ? state.remoteClient.displays
+      : ['A', 'B'];
+    const keySignature = displays.join(',');
+
+    if (splitViewEl.dataset.displays === keySignature) {
+      displays.forEach((id) => renderSplitPaneState(id));
+      return;
+    }
+
+    splitViewEl.dataset.displays = keySignature;
+    splitViewEl.innerHTML = '';
+    splitPaneEls.clear();
+    splitViewEl.classList.toggle('rm-split-scroll', displays.length > 2);
+
+    const buzz = () => navigator.vibrate?.(12);
+
+    displays.forEach((id) => {
+      ensurePaneState(id);
+      const pane = document.createElement('section');
+      pane.className = 'rm-pane';
+      pane.dataset.display = id;
+      pane.innerHTML = `
+        <div class="rm-pane-head">
+          <div class="rm-pane-title-group">
+            <span class="rm-pane-dot"></span>
+            <span class="rm-pane-name">จอ ${escapeHtml(id)}</span>
+            <span class="rm-pane-page">0 / 0</span>
+            <span class="rm-pane-flag rm-pane-flag-lock hidden">ปักหมุด</span>
+            <span class="rm-pane-flag rm-pane-flag-black hidden">จอดำ</span>
+          </div>
+          <div class="rm-pane-tools">
+            <button type="button" class="rm-pbtn rm-pbtn-laser">เลเซอร์</button>
+            <button type="button" class="rm-pbtn rm-pbtn-lock">ปักหมุด</button>
+            <button type="button" class="rm-pbtn rm-pbtn-black">จอดำ</button>
+          </div>
+        </div>
+        <div class="rm-pane-preview">
+          <img class="rm-pane-img hidden" alt="จอ ${escapeHtml(id)}" draggable="false" />
+          <div class="rm-pane-empty">ยังไม่มีสไลด์ในจอ ${escapeHtml(id)}</div>
+          <div class="rm-pane-laser-dot hidden"></div>
+          <div class="rm-pane-hint hidden">ลากเพื่อเลื่อนภาพ</div>
+        </div>
+        <div class="rm-pane-controls">
+          <button type="button" class="rm-pbtn rm-pbtn-nav rm-pbtn-prev">◀ ก่อนหน้า</button>
+          <div class="rm-pane-zoom">
+            <button type="button" class="rm-pbtn rm-pbtn-zout">−</button>
+            <button type="button" class="rm-pbtn rm-pbtn-zreset">100%</button>
+            <button type="button" class="rm-pbtn rm-pbtn-zin">+</button>
+          </div>
+          <button type="button" class="rm-pbtn rm-pbtn-nav rm-pbtn-next">ถัดไป ▶</button>
+        </div>
+      `;
+
+      const refs = {
+        pane,
+        page: pane.querySelector('.rm-pane-page'),
+        flagLock: pane.querySelector('.rm-pane-flag-lock'),
+        flagBlack: pane.querySelector('.rm-pane-flag-black'),
+        btnLaser: pane.querySelector('.rm-pbtn-laser'),
+        btnLock: pane.querySelector('.rm-pbtn-lock'),
+        btnBlack: pane.querySelector('.rm-pbtn-black'),
+        preview: pane.querySelector('.rm-pane-preview'),
+        img: pane.querySelector('.rm-pane-img'),
+        empty: pane.querySelector('.rm-pane-empty'),
+        laserDot: pane.querySelector('.rm-pane-laser-dot'),
+        hint: pane.querySelector('.rm-pane-hint'),
+        btnPrev: pane.querySelector('.rm-pbtn-prev'),
+        btnNext: pane.querySelector('.rm-pbtn-next'),
+        btnZOut: pane.querySelector('.rm-pbtn-zout'),
+        btnZReset: pane.querySelector('.rm-pbtn-zreset'),
+        btnZIn: pane.querySelector('.rm-pbtn-zin')
+      };
+      splitPaneEls.set(id, refs);
+
+      const sendPaneZoom = (z) => {
+        const ps = ensurePaneState(id);
+        ps.zoom = Math.abs(z - 1) < 0.02 ? 1 : clamp(z, 1, 4);
+        if (ps.zoom <= 1.005) {
+          ps.panX = 0;
+          ps.panY = 0;
+        }
+        const maxPan = Math.max(0, (ps.zoom - 1) / 2);
+        ps.panX = clamp(ps.panX, -maxPan, maxPan);
+        ps.panY = clamp(ps.panY, -maxPan, maxPan);
+        applyPaneTransform(id);
+        sendRemote({ type: 'ZOOM', target: id, zoom: ps.zoom, panX: ps.panX, panY: ps.panY });
+      };
+
+      refs.btnPrev.addEventListener('click', () => {
+        buzz();
+        sendRemote({ type: 'STEP', delta: -1, target: id });
+      });
+      refs.btnNext.addEventListener('click', () => {
+        buzz();
+        sendRemote({ type: 'STEP', delta: 1, target: id });
+      });
+      refs.btnLock.addEventListener('click', () => {
+        buzz();
+        sendRemote({ type: 'LOCK', target: id });
+      });
+      refs.btnBlack.addEventListener('click', () => {
+        buzz();
+        sendRemote({ type: 'BLACK', target: id });
+      });
+      refs.btnLaser.addEventListener('click', () => {
+        buzz();
+        const ps = ensurePaneState(id);
+        ps.laserMode = !ps.laserMode;
+        if (!ps.laserMode) {
+          refs.laserDot.classList.add('hidden');
+          sendRemote({ type: 'LASER', active: false, target: id });
+        }
+        renderSplitPaneState(id);
+      });
+      refs.btnZOut.addEventListener('click', () => sendPaneZoom(ensurePaneState(id).zoom - 0.25));
+      refs.btnZReset.addEventListener('click', () => sendPaneZoom(1));
+      refs.btnZIn.addEventListener('click', () => sendPaneZoom(ensurePaneState(id).zoom + 0.25));
+
+      // Direct laser pointer on this pane's preview when laserMode is active
+      let paneLaserActive = false;
+      let lastLaserTs = 0;
+      const emitPaneLaser = (e) => {
+        const { box, fitW, fitH, offsetX, offsetY } = getFittedImageRect(refs.preview, refs.img);
+        if (fitW < 1 || fitH < 1) return;
+        const lx = clamp((e.clientX - box.left - offsetX) / fitW, 0, 1);
+        const ly = clamp((e.clientY - box.top - offsetY) / fitH, 0, 1);
+        refs.laserDot.style.left = `${offsetX + lx * fitW}px`;
+        refs.laserDot.style.top = `${offsetY + ly * fitH}px`;
+        refs.laserDot.classList.remove('hidden');
+        const now = Date.now();
+        if (now - lastLaserTs > 28) {
+          lastLaserTs = now;
+          sendRemote({ type: 'LASER', active: true, x: lx, y: ly, target: id });
+        }
+      };
+
+      refs.preview.addEventListener('pointerdown', (e) => {
+        const ps = ensurePaneState(id);
+        if (!ps.laserMode) return;
+        paneLaserActive = true;
+        refs.preview.setPointerCapture?.(e.pointerId);
+        emitPaneLaser(e);
+      });
+      refs.preview.addEventListener('pointermove', (e) => {
+        if (!paneLaserActive) return;
+        emitPaneLaser(e);
+      });
+      const endPaneLaser = () => {
+        if (!paneLaserActive) return;
+        paneLaserActive = false;
+        refs.laserDot.classList.add('hidden');
+        sendRemote({ type: 'LASER', active: false, target: id });
+      };
+      refs.preview.addEventListener('pointerup', endPaneLaser);
+      refs.preview.addEventListener('pointercancel', endPaneLaser);
+      refs.preview.addEventListener('lostpointercapture', endPaneLaser);
+
+      // Touch swipe (at 100%) + Drag-to-pan (at >100%) + Pinch-to-zoom + Double-tap per pane
+      let panStart = null;
+      let swipeStart = null;
+      let pinchStart = null;
+      let lastTap = 0;
+      let lastPanTs = 0;
+
+      refs.preview.addEventListener('touchstart', (e) => {
+        const ps = ensurePaneState(id);
+        if (ps.laserMode) return;
+        if (e.touches.length === 2) {
+          pinchStart = {
+            dist: Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY),
+            zoom: ps.zoom
+          };
+          panStart = null;
+          swipeStart = null;
+          return;
+        }
+        if (e.touches.length === 1) {
+          const now = Date.now();
+          if (now - lastTap < 270) {
+            sendPaneZoom(ps.zoom > 1.05 ? 1 : 2);
+            lastTap = 0;
+            return;
+          }
+          lastTap = now;
+          const t = e.touches[0];
+          if (ps.zoom > 1.01) {
+            const { fitW, fitH } = getFittedImageRect(refs.preview, refs.img);
+            panStart = { x: t.clientX, y: t.clientY, panX: ps.panX, panY: ps.panY, fitW, fitH };
+            swipeStart = null;
+          } else {
+            swipeStart = { x: t.clientX, y: t.clientY };
+            panStart = null;
+          }
+        }
+      }, { passive: true });
+
+      refs.preview.addEventListener('touchmove', (e) => {
+        const ps = ensurePaneState(id);
+        if (ps.laserMode) {
+          e.preventDefault();
+          return;
+        }
+        if (e.touches.length === 2 && pinchStart) {
+          e.preventDefault();
+          const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+          ps.zoom = clamp(pinchStart.zoom * (dist / Math.max(1, pinchStart.dist)), 1, 4);
+          const maxPan = Math.max(0, (ps.zoom - 1) / 2);
+          ps.panX = clamp(ps.panX, -maxPan, maxPan);
+          ps.panY = clamp(ps.panY, -maxPan, maxPan);
+          applyPaneTransform(id);
+          return;
+        }
+        if (panStart && e.touches.length === 1) {
+          e.preventDefault();
+          const t = e.touches[0];
+          const maxPan = Math.max(0, (ps.zoom - 1) / 2);
+          ps.panX = clamp(panStart.panX + (t.clientX - panStart.x) / Math.max(1, panStart.fitW), -maxPan, maxPan);
+          ps.panY = clamp(panStart.panY + (t.clientY - panStart.y) / Math.max(1, panStart.fitH), -maxPan, maxPan);
+          applyPaneTransform(id);
+          const now = Date.now();
+          if (now - lastPanTs > 50) {
+            lastPanTs = now;
+            sendRemote({ type: 'PAN', target: id, panX: ps.panX, panY: ps.panY });
+          }
+        }
+      }, { passive: false });
+
+      refs.preview.addEventListener('touchend', (e) => {
+        const ps = ensurePaneState(id);
+        if (ps.laserMode) return;
+        if (pinchStart && e.touches.length < 2) {
+          pinchStart = null;
+          sendRemote({ type: 'ZOOM', target: id, zoom: ps.zoom, panX: ps.panX, panY: ps.panY });
+        }
+        if (panStart) {
+          panStart = null;
+          sendRemote({ type: 'PAN', target: id, panX: ps.panX, panY: ps.panY });
+        }
+        if (swipeStart && e.changedTouches[0]) {
+          const dx = e.changedTouches[0].clientX - swipeStart.x;
+          const dy = e.changedTouches[0].clientY - swipeStart.y;
+          if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy)) {
+            buzz();
+            sendRemote({ type: 'STEP', delta: dx < 0 ? 1 : -1, target: id });
+          }
+          swipeStart = null;
+        }
+      }, { passive: true });
+
+      splitViewEl.appendChild(pane);
+      renderSplitPaneState(id);
+    });
+  }
+
+  function syncRemoteViewMode() {
+    if (!dom.remoteApp) return;
+    const isSplit = state.remoteTarget === 'SPLIT';
+    if (isSplit) {
+      buildSplitPanes();
+      dom.remoteApp.classList.add('remote-split-mode');
+      if (splitViewEl) splitViewEl.classList.remove('hidden');
+    } else {
+      dom.remoteApp.classList.remove('remote-split-mode');
+      if (splitViewEl) splitViewEl.classList.add('hidden');
+      const fallbackId = state.remoteTarget === 'ALL'
+        ? (state.remoteClient.displays[0] || 'A')
+        : state.remoteTarget;
+      const ps = state.remoteClient.panes[fallbackId];
+      if (ps) {
+        applySingleViewFromPane(ps);
+      }
+    }
+    applyRemoteLayoutFix();
+  }
+
+  function applySingleViewFromPane(ps) {
+    const rc = state.remoteClient;
+    rc.page = ps.page;
+    rc.total = ps.total;
+    rc.zoom = ps.zoom;
+    rc.panX = ps.panX;
+    rc.panY = ps.panY;
+    rc.locked = ps.locked;
+    rc.black = ps.black;
+    rc.shownKey = ps.shownKey;
+    if (ps.aspect > 0.25 && ps.aspect < 5) lastSlideAspect = ps.aspect;
+
+    dom.rmPageInfo.textContent = rc.total > 0 ? `${rc.page} / ${rc.total}` : '0 / 0';
+    dom.rmBadge.classList.toggle('hidden', !rc.locked);
+    dom.rmLock.classList.toggle('is-active', rc.locked);
+    dom.rmBlack.classList.toggle('is-active', rc.black);
+    dom.rmNoteText.textContent = ps.note || 'ไม่มีโน้ตสำหรับหน้านี้';
+    dom.rmNoteDot.classList.toggle('hidden', !String(ps.note || '').trim());
+
+    if (ps.dataUrl && ps.total > 0) {
+      dom.rmPreviewImg.onload = () => {
+        if (dom.rmPreviewImg.naturalWidth > 0 && dom.rmPreviewImg.naturalHeight > 0) {
+          lastSlideAspect = dom.rmPreviewImg.naturalWidth / dom.rmPreviewImg.naturalHeight;
+          applyRemoteLayoutFix();
+        }
+        applyRemotePreviewTransform();
+      };
+      dom.rmPreviewImg.classList.remove('hidden');
+      dom.rmPreviewEmpty.classList.add('hidden');
+      dom.rmPreviewImg.src = ps.dataUrl;
+    } else if (ps.total === 0) {
+      dom.rmPreviewImg.classList.add('hidden');
+      dom.rmPreviewEmpty.classList.remove('hidden');
+    }
+    applyRemotePreviewTransform();
   }
 
   function restoreRemoteAncestors() {
@@ -1868,9 +2617,8 @@
     el.style.setProperty('flex', '0 0 auto', 'important');
   }
 
-  // Sizes BOTH Preview and Touchpad to the EXACT same pixel box & slide aspect ratio on mobile and tablet
   function applyRemoteLayoutFix() {
-    if (!remoteFixActive || !dom.remoteApp || !dom.rmPreviewWrap) return;
+    if (!remoteFixActive || !dom.remoteApp) return;
     ensureRemoteStyle();
     document.documentElement.classList.add('mode-remote-html');
 
@@ -1881,12 +2629,27 @@
     dom.remoteApp.style.height = `${vh}px`;
     dom.remoteApp.style.maxHeight = `${vh}px`;
 
+    // Split View Mode (A top / B bottom)
+    if (state.remoteTarget === 'SPLIT') {
+      if (splitViewEl) {
+        splitViewEl.classList.toggle('rm-split-compact', vh < 740);
+      }
+      if (window.scrollY > 0 || document.documentElement.scrollTop > 0) {
+        window.scrollTo(0, 0);
+      }
+      requestAnimationFrame(() => {
+        for (const id of splitPaneEls.keys()) applyPaneTransform(id);
+      });
+      return;
+    }
+
+    // Single-Screen Mode (Matched 1:1 Preview & Touchpad)
+    if (!dom.rmPreviewWrap) return;
     const padVisible = !!(dom.rmPadPanel && !dom.rmPadPanel.classList.contains('hidden'));
     const noteVisible = !!(dom.rmNotePanel && !dom.rmNotePanel.classList.contains('hidden'));
     const activePanel = padVisible ? dom.rmPadPanel : (noteVisible ? dom.rmNotePanel : null);
     const activeInner = padVisible ? dom.rmTouchpad : (noteVisible ? dom.rmNotePanel : null);
 
-    // Ensure wrappers shrink cleanly on iPadOS WebKit
     const trackAncestor = (anc) => {
       if (!anc || anc === dom.remoteApp) return;
       if (!remoteModifiedAncestors.some((x) => x.el === anc)) {
@@ -1924,7 +2687,6 @@
       lastPadExtraH = measureOtherHeight(dom.rmPadPanel, new Set([dom.rmTouchpad]), true);
     }
 
-    // Detect if Preview and Panel are placed side-by-side or stacked vertically
     let isSideBySide = false;
     if (activePanel) {
       const lca = findLowestCommonAncestor(dom.rmPreviewWrap, activePanel, dom.remoteApp);
@@ -1970,7 +2732,6 @@
     boxW = Math.max(120, Math.min(availW, boxW));
     boxH = Math.max(80, Math.min(availH, boxH));
 
-    // Exact 1:1 matching dimensions on Preview & Touchpad
     applyExactBoxSize(dom.rmPreviewWrap, boxW, boxH);
     if (dom.rmTouchpad) {
       applyExactBoxSize(dom.rmTouchpad, boxW, boxH);
@@ -1998,13 +2759,18 @@
     document.documentElement.classList.remove('mode-remote-html');
     document.documentElement.style.height = '';
     document.body.style.height = '';
-    const styleEl = document.getElementById(REMOTE_STYLE_ID);
-    if (styleEl) styleEl.remove();
-    restoreRemoteAncestors();
     if (dom.remoteApp) {
+      dom.remoteApp.classList.remove('remote-split-mode');
       dom.remoteApp.style.height = '';
       dom.remoteApp.style.maxHeight = '';
     }
+    if (splitViewEl) splitViewEl.classList.add('hidden');
+    if (splitHostContainer) {
+      Array.from(splitHostContainer.children).forEach((el) => el.classList.remove('rm-single-only'));
+    }
+    const styleEl = document.getElementById(REMOTE_STYLE_ID);
+    if (styleEl) styleEl.remove();
+    restoreRemoteAncestors();
     const resetProps = ['width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'flex'];
     [dom.rmPreviewWrap, dom.rmTouchpad, dom.rmPadPanel, dom.rmNotePanel].forEach((el) => {
       if (!el) return;
@@ -2016,8 +2782,10 @@
     dom.desktopApp.classList.add('hidden');
     dom.remoteApp.classList.remove('hidden');
     document.body.classList.add('mode-remote');
+    state.remoteTarget = 'SPLIT';
     remoteFixActive = true;
-    applyRemoteLayoutFix();
+    renderRemoteTargets();
+    syncRemoteViewMode();
     requestAnimationFrame(applyRemoteLayoutFix);
     setTimeout(applyRemoteLayoutFix, 160);
 
@@ -2027,21 +2795,28 @@
     } else {
       dom.rmJoinBox.classList.remove('hidden');
     }
-    renderRemoteTargets();
   }
 
   function renderRemoteTargets() {
     const rc = state.remoteClient;
-    const list = [...(rc.displays || ['A', 'B']), 'ALL'];
+    const displays = (rc.displays && rc.displays.length) ? rc.displays : ['A', 'B'];
+    const list = ['SPLIT', ...displays, 'ALL'];
     dom.rmTargets.innerHTML = '';
     list.forEach((id) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = `rm-target-btn${state.remoteTarget === id ? ' active' : ''}`;
-      b.textContent = id === 'ALL' ? 'ทุกจอ' : `จอ ${id}`;
+      if (id === 'SPLIT') {
+        b.textContent = displays.length === 2 ? `แบ่งจอ ${displays[0]}/${displays[1]}` : `แบ่ง ${displays.length} จอ`;
+      } else if (id === 'ALL') {
+        b.textContent = 'ทุกจอ';
+      } else {
+        b.textContent = `จอ ${id}`;
+      }
       b.addEventListener('click', () => {
         state.remoteTarget = id;
         renderRemoteTargets();
+        syncRemoteViewMode();
         sendRemote({ type: 'SELECT_TARGET', target: id });
       });
       dom.rmTargets.appendChild(b);
@@ -2084,36 +2859,52 @@
     dom.rmPanHint.classList.toggle('hidden', rc.zoom <= 1.01);
   }
 
-  function applyRemoteMetaToUi(msg) {
-    const rc = state.remoteClient;
-    rc.page = msg.page || 0;
-    rc.total = msg.total || 0;
-    rc.zoom = Number.isFinite(msg.zoom)
+  function applyIncomingPaneMeta(msg) {
+    const id = msg.displayId || 'A';
+    const ps = ensurePaneState(id);
+    ps.page = msg.page || 0;
+    ps.total = msg.total || 0;
+    ps.zoom = Number.isFinite(msg.zoom)
       ? (Math.abs(msg.zoom - 1) < 0.01 ? 1 : clamp(msg.zoom, 1, 4))
       : 1;
-    const maxPan = Math.max(0, (rc.zoom - 1) / 2);
-    rc.panX = rc.zoom === 1 ? 0 : clamp(msg.panX || 0, -maxPan, maxPan);
-    rc.panY = rc.zoom === 1 ? 0 : clamp(msg.panY || 0, -maxPan, maxPan);
-    rc.locked = !!msg.locked;
-    rc.black = !!msg.black;
-
-    dom.rmPageInfo.textContent = rc.total > 0 ? `${rc.page} / ${rc.total}` : '0 / 0';
-    dom.rmBadge.classList.toggle('hidden', !rc.locked);
-    dom.rmLock.classList.toggle('is-active', rc.locked);
-    dom.rmBlack.classList.toggle('is-active', rc.black);
-    const note = msg.note || '';
-    dom.rmNoteText.textContent = note || 'ไม่มีโน้ตสำหรับหน้านี้';
-    dom.rmNoteDot.classList.toggle('hidden', !note.trim());
-    applyRemotePreviewTransform();
+    const maxPan = Math.max(0, (ps.zoom - 1) / 2);
+    ps.panX = ps.zoom === 1 ? 0 : clamp(msg.panX || 0, -maxPan, maxPan);
+    ps.panY = ps.zoom === 1 ? 0 : clamp(msg.panY || 0, -maxPan, maxPan);
+    ps.locked = !!msg.locked;
+    ps.black = !!msg.black;
+    ps.note = msg.note || '';
+    if (ps.total === 0) {
+      ps.dataUrl = null;
+      ps.shownKey = '';
+    }
+    return ps;
   }
 
   function scheduleRemotePullRetry(displayId, pageKey) {
-    clearTimeout(remoteRetryTimer);
-    remoteRetryTimer = setTimeout(() => {
-      if (state.remoteClient.shownKey !== pageKey && state.remoteClient.conn?.open) {
+    const prev = remoteRetryTimers.get(displayId);
+    if (prev) clearTimeout(prev);
+    const tid = setTimeout(() => {
+      remoteRetryTimers.delete(displayId);
+      const ps = ensurePaneState(displayId);
+      if (ps.shownKey !== pageKey && state.remoteClient.conn?.open) {
         sendRemote({ type: 'REQUEST_PREVIEW', target: displayId });
       }
     }, 1200);
+    remoteRetryTimers.set(displayId, tid);
+  }
+
+  function clearAllRemoteRetries() {
+    for (const tid of remoteRetryTimers.values()) clearTimeout(tid);
+    remoteRetryTimers.clear();
+  }
+
+  function shouldMirrorToSingleView(displayId) {
+    if (state.remoteTarget === 'SPLIT') return false;
+    if (state.remoteTarget === 'ALL') {
+      const first = (state.remoteClient.displays && state.remoteClient.displays[0]) || 'A';
+      return displayId === first;
+    }
+    return displayId === state.remoteTarget;
   }
 
   async function connectRemoteClient(code) {
@@ -2127,6 +2918,8 @@
     dom.rmRoomStatus.classList.remove('ok');
     state.remoteClient.lastSeq = 0;
     state.remoteClient.shownKey = '';
+    state.remoteClient.panes = {};
+    clearAllRemoteRetries();
 
     try {
       const PeerLib = await waitForGlobal('Peer');
@@ -2143,76 +2936,62 @@
           dom.rmJoinBox.classList.add('hidden');
           dom.rmRoomStatus.textContent = `เชื่อมต่อ ${room}`;
           dom.rmRoomStatus.classList.add('ok');
-          applyRemoteLayoutFix();
+          syncRemoteViewMode();
+          sendRemote({ type: 'SELECT_TARGET', target: state.remoteTarget });
         });
         conn.on('data', (msg) => {
           if (!msg || !msg.type) return;
           const rc = state.remoteClient;
 
           if (msg.type === 'META') {
-            rc.displays = msg.displays || ['A', 'B'];
-            if (!state.remoteTarget || (!rc.displays.includes(state.remoteTarget) && state.remoteTarget !== 'ALL')) {
-              state.remoteTarget = rc.displays[0] || 'A';
+            rc.displays = (Array.isArray(msg.displays) && msg.displays.length) ? msg.displays : ['A', 'B'];
+            if (state.remoteTarget !== 'SPLIT' && state.remoteTarget !== 'ALL' && !rc.displays.includes(state.remoteTarget)) {
+              state.remoteTarget = 'SPLIT';
             }
             renderRemoteTargets();
-            applyRemoteLayoutFix();
+            syncRemoteViewMode();
           } else if (msg.type === 'PREVIEW_META') {
-            if (typeof msg.seq === 'number' && msg.seq < rc.lastSeq) return;
-            if (typeof msg.seq === 'number') rc.lastSeq = msg.seq;
-            applyRemoteMetaToUi(msg);
+            const id = msg.displayId || 'A';
+            const ps = ensurePaneState(id);
+            if (typeof msg.seq === 'number' && msg.seq < ps.lastSeq) return;
+            if (typeof msg.seq === 'number') ps.lastSeq = msg.seq;
+            applyIncomingPaneMeta(msg);
 
             if ((msg.total || 0) === 0) {
-              clearTimeout(remoteRetryTimer);
-              rc.shownKey = '';
-              dom.rmPreviewImg.classList.add('hidden');
-              dom.rmPreviewEmpty.classList.remove('hidden');
+              const prev = remoteRetryTimers.get(id);
+              if (prev) { clearTimeout(prev); remoteRetryTimers.delete(id); }
             } else {
-              const expectKey = `${msg.displayId}:${msg.page}`;
-              if (rc.shownKey !== expectKey) {
-                scheduleRemotePullRetry(msg.displayId, expectKey);
+              const expectKey = `${id}:${msg.page}`;
+              if (ps.shownKey !== expectKey) {
+                scheduleRemotePullRetry(id, expectKey);
               }
             }
+            renderSplitPaneState(id);
+            if (shouldMirrorToSingleView(id)) applySingleViewFromPane(ps);
           } else if (msg.type === 'PREVIEW') {
-            if (typeof msg.seq === 'number' && msg.seq < rc.lastSeq) return;
-            if (typeof msg.seq === 'number') rc.lastSeq = msg.seq;
-            applyRemoteMetaToUi(msg);
+            const id = msg.displayId || 'A';
+            const ps = ensurePaneState(id);
+            if (typeof msg.seq === 'number' && msg.seq < ps.lastSeq) return;
+            if (typeof msg.seq === 'number') ps.lastSeq = msg.seq;
+            applyIncomingPaneMeta(msg);
 
             if (msg.dataUrl) {
-              clearTimeout(remoteRetryTimer);
-              rc.shownKey = `${msg.displayId}:${msg.page}`;
-              dom.rmPreviewImg.onload = () => {
-                const nw = dom.rmPreviewImg.naturalWidth;
-                const nh = dom.rmPreviewImg.naturalHeight;
-                if (nw > 0 && nh > 0) {
-                  const newAspect = nw / nh;
-                  if (Math.abs(newAspect - lastSlideAspect) > 0.015) {
-                    lastSlideAspect = newAspect;
-                    applyRemoteLayoutFix();
-                  }
-                }
-                applyRemotePreviewTransform();
-              };
-              dom.rmPreviewImg.classList.remove('hidden');
-              dom.rmPreviewEmpty.classList.add('hidden');
-              dom.rmPreviewImg.src = msg.dataUrl;
-              if (dom.rmPreviewImg.complete && dom.rmPreviewImg.naturalWidth > 0) {
-                const newAspect = dom.rmPreviewImg.naturalWidth / dom.rmPreviewImg.naturalHeight;
-                if (Math.abs(newAspect - lastSlideAspect) > 0.015) {
-                  lastSlideAspect = newAspect;
-                  applyRemoteLayoutFix();
-                }
-                applyRemotePreviewTransform();
-              }
+              const prev = remoteRetryTimers.get(id);
+              if (prev) { clearTimeout(prev); remoteRetryTimers.delete(id); }
+              ps.dataUrl = msg.dataUrl;
+              ps.shownKey = `${id}:${msg.page}`;
             } else if ((msg.total || 0) === 0) {
-              clearTimeout(remoteRetryTimer);
-              rc.shownKey = '';
-              dom.rmPreviewImg.classList.add('hidden');
-              dom.rmPreviewEmpty.classList.remove('hidden');
+              const prev = remoteRetryTimers.get(id);
+              if (prev) { clearTimeout(prev); remoteRetryTimers.delete(id); }
+              ps.dataUrl = null;
+              ps.shownKey = '';
             }
+            renderSplitPaneState(id);
+            if (shouldMirrorToSingleView(id)) applySingleViewFromPane(ps);
           }
         });
         conn.on('close', () => {
-          clearTimeout(remoteRetryTimer);
+          clearAllRemoteRetries();
           dom.rmRoomStatus.textContent = 'การเชื่อมต่อหลุด';
           dom.rmRoomStatus.classList.remove('ok');
         });
@@ -2235,7 +3014,7 @@
     const buzz = () => navigator.vibrate?.(12);
     dom.rmJoinBtn.addEventListener('click', () => connectRemoteClient(dom.rmJoinInput.value));
     dom.rmBackToHost.addEventListener('click', () => {
-      clearTimeout(remoteRetryTimer);
+      clearAllRemoteRetries();
       clearRemoteLayoutFix();
       dom.remoteApp.classList.add('hidden');
       dom.desktopApp.classList.remove('hidden');
@@ -2276,7 +3055,6 @@
       applyRemoteLayoutFix();
     });
 
-    // Keep Preview & Touchpad matched 1:1 across rotation, Safari bar collapse, and resume
     window.addEventListener('resize', () => {
       if (remoteFixActive) applyRemoteLayoutFix();
     });
@@ -2299,7 +3077,7 @@
       }
     });
 
-    // Touchpad laser (1:1 coordinates matching Preview slide box)
+    // Touchpad laser (Single-screen mode)
     let padActive = false;
     let lastPadTs = 0;
     const handlePad = (e) => {
@@ -2336,7 +3114,7 @@
     dom.rmTouchpad.addEventListener('lostpointercapture', endPad);
     dom.rmTouchpad.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
 
-    // Preview swipe (at 100%) + Drag-to-pan (at >100%) + Pinch-to-zoom + Double-tap
+    // Single-screen preview gestures
     let panStart = null;
     let swipeStart = null;
     let pinchStart = null;
@@ -2520,9 +3298,9 @@
       syncProjector(d);
     });
 
-    dom.btnLock.addEventListener('click', () => { const d = getActiveDisplay(); d.locked = !d.locked; onDisplayChanged(d, false); });
-    dom.btnBlack.addEventListener('click', () => { const d = getActiveDisplay(); d.black = !d.black; if (d.black) d.white = false; onDisplayChanged(d, false); });
-    dom.btnWhite.addEventListener('click', () => { const d = getActiveDisplay(); d.white = !d.white; if (d.white) d.black = false; onDisplayChanged(d, false); });
+    dom.btnLock.addEventListener('click', () => { const d = getActiveDisplay(); d.locked = !d.locked; onDisplayChanged(d, false, true); });
+    dom.btnBlack.addEventListener('click', () => { const d = getActiveDisplay(); d.black = !d.black; if (d.black) d.white = false; onDisplayChanged(d, false, true); });
+    dom.btnWhite.addEventListener('click', () => { const d = getActiveDisplay(); d.white = !d.white; if (d.white) d.black = false; onDisplayChanged(d, false, true); });
 
     dom.btnFullModal.addEventListener('click', () => {
       dom.fsModal.classList.remove('hidden');
@@ -2538,14 +3316,15 @@
     dom.fsZoomOut.addEventListener('click', () => { const d = getActiveDisplay(); setZoomAt(d, d.zoom - 0.25, undefined, undefined, dom.fsWrap, fsRect, fsOrig); });
     dom.fsZoomReset.addEventListener('click', () => { const d = getActiveDisplay(); setZoomAt(d, 1, undefined, undefined, dom.fsWrap, fsRect, fsOrig); });
     dom.fsZoomIn.addEventListener('click', () => { const d = getActiveDisplay(); setZoomAt(d, d.zoom + 0.25, undefined, undefined, dom.fsWrap, fsRect, fsOrig); });
-    dom.fsLock.addEventListener('click', () => { const d = getActiveDisplay(); d.locked = !d.locked; onDisplayChanged(d, false); renderFullscreenStage(); });
-    dom.fsBlack.addEventListener('click', () => { const d = getActiveDisplay(); d.black = !d.black; onDisplayChanged(d, false); renderFullscreenStage(); });
+    dom.fsLock.addEventListener('click', () => { const d = getActiveDisplay(); d.locked = !d.locked; onDisplayChanged(d, false, true); renderFullscreenStage(); });
+    dom.fsBlack.addEventListener('click', () => { const d = getActiveDisplay(); d.black = !d.black; onDisplayChanged(d, false, true); renderFullscreenStage(); });
 
     dom.btnAddDisplay.addEventListener('click', () => {
       const nextChar = String.fromCharCode(65 + state.displays.length);
       state.displays.push(makeDisplay(nextChar));
       renderDisplayCards();
       sendHostMeta();
+      pushAllDisplaysToRemote(true, null);
     });
 
     dom.noteInput.addEventListener('input', () => {
@@ -2605,15 +3384,15 @@
         stepDisplay(d, -1);
       } else if (e.code === 'KeyL') {
         d.locked = !d.locked;
-        onDisplayChanged(d, false);
+        onDisplayChanged(d, false, true);
       } else if (e.code === 'KeyB') {
         d.black = !d.black;
         if (d.black) d.white = false;
-        onDisplayChanged(d, false);
+        onDisplayChanged(d, false, true);
       } else if (e.code === 'KeyW') {
         d.white = !d.white;
         if (d.white) d.black = false;
-        onDisplayChanged(d, false);
+        onDisplayChanged(d, false, true);
       } else if (e.code === 'KeyP') {
         state.tool = state.tool === 'laser' ? 'none' : 'laser';
         renderMainStage();
