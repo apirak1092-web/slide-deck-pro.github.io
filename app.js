@@ -7,6 +7,7 @@
   const CHANNEL_NAME = 'slidedeck_pro_v1';
   const NOTES_KEY = 'slidedeck_notes_v1';
   const BASE_URL_KEY = 'slidedeck_qr_base_v1';
+  const REMOTE_STYLE_ID = 'remoteViewportFixStyle';
 
   const $ = (id) => document.getElementById(id);
   const bc = ('BroadcastChannel' in window) ? new BroadcastChannel(CHANNEL_NAME) : null;
@@ -169,6 +170,9 @@
   let toastTimer = null;
   let thumbQueue = [];
   let thumbRunning = false;
+
+  let remoteFixActive = false;
+  let remoteModifiedAncestors = [];
 
   // ================= HELPERS =================
   function makeDisplay(id) {
@@ -1429,11 +1433,199 @@
     });
   }
 
-  // ================= MOBILE REMOTE CLIENT (100dvh) =================
+  // ================= MOBILE / IPAD REMOTE CLIENT =================
+  function ensureRemoteStyle() {
+    if (document.getElementById(REMOTE_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = REMOTE_STYLE_ID;
+    style.textContent = `
+      html.mode-remote-html,
+      body.mode-remote {
+        margin: 0 !important;
+        padding: 0 !important;
+        width: 100% !important;
+        overflow: hidden !important;
+        overscroll-behavior: none !important;
+      }
+      body.mode-remote #remoteApp:not(.hidden) {
+        box-sizing: border-box !important;
+        width: 100% !important;
+        overflow-x: hidden !important;
+        overflow-y: auto !important;
+        -webkit-overflow-scrolling: touch;
+        padding-top: env(safe-area-inset-top, 0px) !important;
+        padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+      }
+      body.mode-remote #rmPreviewWrap {
+        position: relative !important;
+        box-sizing: border-box !important;
+        width: 100% !important;
+        aspect-ratio: auto !important;
+        overflow: hidden !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        touch-action: none !important;
+      }
+      body.mode-remote #rmPreviewImg:not(.hidden) {
+        position: absolute !important;
+        top: 0 !important;
+        right: 0 !important;
+        bottom: 0 !important;
+        left: 0 !important;
+        z-index: 1 !important;
+        display: block !important;
+        width: 100% !important;
+        height: 100% !important;
+        max-width: 100% !important;
+        max-height: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        object-fit: contain !important;
+        object-position: center center !important;
+        transform-origin: center center !important;
+        -webkit-backface-visibility: hidden !important;
+        backface-visibility: hidden !important;
+      }
+      body.mode-remote #rmBadge,
+      body.mode-remote #rmPanHint {
+        z-index: 2 !important;
+      }
+      body.mode-remote #rmPadPanel:not(.hidden) {
+        flex-shrink: 0 !important;
+        overflow: hidden !important;
+      }
+      body.mode-remote #rmTouchpad {
+        touch-action: none !important;
+      }
+      body.mode-remote #rmNotePanel:not(.hidden) {
+        flex-shrink: 0 !important;
+        overflow-y: auto !important;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function restoreRemoteAncestors() {
+    for (const entry of remoteModifiedAncestors) {
+      entry.el.style.minHeight = entry.minHeight;
+      entry.el.style.minWidth = entry.minWidth;
+      entry.el.style.boxSizing = entry.boxSizing;
+      entry.el.style.flex = entry.flex;
+      entry.el.style.overflow = entry.overflow;
+    }
+    remoteModifiedAncestors = [];
+  }
+
+  function applyRemoteLayoutFix() {
+    if (!remoteFixActive || !dom.remoteApp || !dom.rmPreviewWrap) return;
+    ensureRemoteStyle();
+    document.documentElement.classList.add('mode-remote-html');
+
+    const vv = window.visualViewport;
+    const vh = Math.max(320, Math.round((vv ? vv.height : window.innerHeight) || 700));
+    document.documentElement.style.height = `${vh}px`;
+    document.body.style.height = `${vh}px`;
+    dom.remoteApp.style.height = `${vh}px`;
+    dom.remoteApp.style.maxHeight = `${vh}px`;
+
+    // Ensure intermediate wrappers between #rmPreviewWrap and #remoteApp shrink cleanly on iPadOS
+    let anc = dom.rmPreviewWrap.parentElement;
+    while (anc && anc !== dom.remoteApp) {
+      if (!remoteModifiedAncestors.some((x) => x.el === anc)) {
+        remoteModifiedAncestors.push({
+          el: anc,
+          minHeight: anc.style.minHeight,
+          minWidth: anc.style.minWidth,
+          boxSizing: anc.style.boxSizing,
+          flex: anc.style.flex,
+          overflow: anc.style.overflow
+        });
+      }
+      const st = getComputedStyle(anc);
+      anc.style.minHeight = '0';
+      anc.style.boxSizing = 'border-box';
+      if (st.display.includes('flex')) {
+        if (st.flexDirection.startsWith('column')) {
+          anc.style.flex = '1 1 0%';
+          anc.style.overflow = 'hidden';
+        } else {
+          anc.style.minWidth = '0';
+        }
+      }
+      anc = anc.parentElement;
+    }
+
+    const wrapParent = dom.rmPreviewWrap.parentElement;
+    const pStyle = wrapParent ? getComputedStyle(wrapParent) : null;
+    const isColFlex = !!(pStyle && pStyle.display.includes('flex') && pStyle.flexDirection.startsWith('column'));
+    const isGrid = !!(pStyle && pStyle.display.includes('grid'));
+
+    const previewMin = Math.max(120, Math.round(vh * 0.24));
+    const previewMax = Math.max(220, Math.round(vh * 0.56));
+    if (isColFlex) {
+      dom.rmPreviewWrap.style.flex = '1 1 0%';
+      dom.rmPreviewWrap.style.height = 'auto';
+      dom.rmPreviewWrap.style.minHeight = `${previewMin}px`;
+      dom.rmPreviewWrap.style.maxHeight = `${previewMax}px`;
+    } else if (isGrid) {
+      dom.rmPreviewWrap.style.height = '100%';
+      dom.rmPreviewWrap.style.minHeight = `${previewMin}px`;
+      dom.rmPreviewWrap.style.maxHeight = `${previewMax}px`;
+    } else {
+      dom.rmPreviewWrap.style.height = `${Math.round(vh * 0.42)}px`;
+      dom.rmPreviewWrap.style.minHeight = `${previewMin}px`;
+      dom.rmPreviewWrap.style.maxHeight = `${previewMax}px`;
+    }
+
+    if (dom.rmPadPanel) {
+      dom.rmPadPanel.style.maxHeight = `${Math.max(110, Math.round(vh * 0.24))}px`;
+    }
+    if (dom.rmTouchpad) {
+      dom.rmTouchpad.style.maxHeight = `${Math.max(90, Math.round(vh * 0.18))}px`;
+    }
+    if (dom.rmNotePanel) {
+      dom.rmNotePanel.style.maxHeight = `${Math.max(110, Math.round(vh * 0.26))}px`;
+    }
+
+    if (window.scrollY > 0 || document.documentElement.scrollTop > 0) {
+      window.scrollTo(0, 0);
+    }
+    requestAnimationFrame(applyRemotePreviewTransform);
+  }
+
+  function clearRemoteLayoutFix() {
+    remoteFixActive = false;
+    document.documentElement.classList.remove('mode-remote-html');
+    document.documentElement.style.height = '';
+    document.body.style.height = '';
+    const styleEl = document.getElementById(REMOTE_STYLE_ID);
+    if (styleEl) styleEl.remove();
+    restoreRemoteAncestors();
+    if (dom.remoteApp) {
+      dom.remoteApp.style.height = '';
+      dom.remoteApp.style.maxHeight = '';
+    }
+    if (dom.rmPreviewWrap) {
+      dom.rmPreviewWrap.style.flex = '';
+      dom.rmPreviewWrap.style.height = '';
+      dom.rmPreviewWrap.style.minHeight = '';
+      dom.rmPreviewWrap.style.maxHeight = '';
+    }
+    if (dom.rmPadPanel) dom.rmPadPanel.style.maxHeight = '';
+    if (dom.rmTouchpad) dom.rmTouchpad.style.maxHeight = '';
+    if (dom.rmNotePanel) dom.rmNotePanel.style.maxHeight = '';
+  }
+
   function enterRemoteMode(prefillCode) {
     dom.desktopApp.classList.add('hidden');
     dom.remoteApp.classList.remove('hidden');
     document.body.classList.add('mode-remote');
+    remoteFixActive = true;
+    applyRemoteLayoutFix();
+    requestAnimationFrame(applyRemoteLayoutFix);
+    setTimeout(applyRemoteLayoutFix, 140);
+
     if (prefillCode) {
       dom.rmJoinInput.value = prefillCode.toUpperCase();
       connectRemoteClient(prefillCode.toUpperCase());
@@ -1469,15 +1661,30 @@
   function applyRemotePreviewTransform() {
     const rc = state.remoteClient;
     const img = dom.rmPreviewImg;
+    if (!img || !dom.rmPreviewWrap) return;
+
+    if (!Number.isFinite(rc.zoom) || rc.zoom <= 1.005) {
+      rc.zoom = 1;
+      rc.panX = 0;
+      rc.panY = 0;
+      img.style.transform = '';
+      dom.rmZoomReset.textContent = '100%';
+      dom.rmPanHint.classList.add('hidden');
+      return;
+    }
+
     const box = dom.rmPreviewWrap.getBoundingClientRect();
     const natW = img.naturalWidth || 16;
     const natH = img.naturalHeight || 9;
     const fitScale = Math.min(box.width / natW, box.height / natH);
     const fitW = natW * fitScale;
     const fitH = natH * fitScale;
+    const maxPan = Math.max(0, (rc.zoom - 1) / 2);
+    rc.panX = clamp(rc.panX || 0, -maxPan, maxPan);
+    rc.panY = clamp(rc.panY || 0, -maxPan, maxPan);
     const tx = rc.panX * fitW;
     const ty = rc.panY * fitH;
-    img.style.transform = `translate(${tx}px, ${ty}px) scale(${rc.zoom})`;
+    img.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${rc.zoom})`;
     dom.rmZoomReset.textContent = `${Math.round(rc.zoom * 100)}%`;
     dom.rmPanHint.classList.toggle('hidden', rc.zoom <= 1.01);
   }
@@ -1507,6 +1714,7 @@
           dom.rmJoinBox.classList.add('hidden');
           dom.rmRoomStatus.textContent = `เชื่อมต่อ ${room}`;
           dom.rmRoomStatus.classList.add('ok');
+          applyRemoteLayoutFix();
         });
         conn.on('data', (msg) => {
           if (msg.type === 'META') {
@@ -1515,13 +1723,17 @@
               state.remoteTarget = state.remoteClient.displays[0] || 'A';
             }
             renderRemoteTargets();
+            applyRemoteLayoutFix();
           } else if (msg.type === 'PREVIEW') {
             const rc = state.remoteClient;
             rc.page = msg.page || 0;
             rc.total = msg.total || 0;
-            rc.zoom = msg.zoom || 1;
-            rc.panX = msg.panX || 0;
-            rc.panY = msg.panY || 0;
+            rc.zoom = Number.isFinite(msg.zoom)
+              ? (Math.abs(msg.zoom - 1) < 0.01 ? 1 : clamp(msg.zoom, 1, 4))
+              : 1;
+            const maxPan = Math.max(0, (rc.zoom - 1) / 2);
+            rc.panX = rc.zoom === 1 ? 0 : clamp(msg.panX || 0, -maxPan, maxPan);
+            rc.panY = rc.zoom === 1 ? 0 : clamp(msg.panY || 0, -maxPan, maxPan);
             rc.locked = !!msg.locked;
             rc.black = !!msg.black;
 
@@ -1534,10 +1746,17 @@
             dom.rmNoteDot.classList.toggle('hidden', !note.trim());
 
             if (msg.dataUrl) {
-              dom.rmPreviewImg.onload = () => applyRemotePreviewTransform();
-              dom.rmPreviewImg.src = msg.dataUrl;
+              dom.rmPreviewImg.onload = () => {
+                applyRemoteLayoutFix();
+                applyRemotePreviewTransform();
+              };
               dom.rmPreviewImg.classList.remove('hidden');
               dom.rmPreviewEmpty.classList.add('hidden');
+              dom.rmPreviewImg.src = msg.dataUrl;
+              if (dom.rmPreviewImg.complete && dom.rmPreviewImg.naturalWidth > 0) {
+                applyRemoteLayoutFix();
+                applyRemotePreviewTransform();
+              }
             } else {
               dom.rmPreviewImg.classList.add('hidden');
               dom.rmPreviewEmpty.classList.remove('hidden');
@@ -1563,6 +1782,7 @@
     const buzz = () => navigator.vibrate?.(12);
     dom.rmJoinBtn.addEventListener('click', () => connectRemoteClient(dom.rmJoinInput.value));
     dom.rmBackToHost.addEventListener('click', () => {
+      clearRemoteLayoutFix();
       dom.remoteApp.classList.add('hidden');
       dom.desktopApp.classList.remove('hidden');
       document.body.classList.remove('mode-remote');
@@ -1575,8 +1795,8 @@
 
     const sendRmZoom = (z) => {
       const rc = state.remoteClient;
-      rc.zoom = clamp(z, 1, 4);
-      if (rc.zoom <= 1.001) { rc.panX = 0; rc.panY = 0; }
+      rc.zoom = Math.abs(z - 1) < 0.02 ? 1 : clamp(z, 1, 4);
+      if (rc.zoom <= 1.005) { rc.panX = 0; rc.panY = 0; }
       const maxPan = Math.max(0, (rc.zoom - 1) / 2);
       rc.panX = clamp(rc.panX, -maxPan, maxPan);
       rc.panY = clamp(rc.panY, -maxPan, maxPan);
@@ -1592,13 +1812,33 @@
       dom.rmTabNote.classList.remove('active');
       dom.rmPadPanel.classList.remove('hidden');
       dom.rmNotePanel.classList.add('hidden');
+      applyRemoteLayoutFix();
     });
     dom.rmTabNote.addEventListener('click', () => {
       dom.rmTabNote.classList.add('active');
       dom.rmTabPad.classList.remove('active');
       dom.rmNotePanel.classList.remove('hidden');
       dom.rmPadPanel.classList.add('hidden');
+      applyRemoteLayoutFix();
     });
+
+    // Keep iPad viewport and preview centered across rotation & Safari toolbar changes
+    window.addEventListener('resize', () => {
+      if (remoteFixActive) applyRemoteLayoutFix();
+    });
+    window.addEventListener('orientationchange', () => {
+      if (remoteFixActive) {
+        setTimeout(() => {
+          window.scrollTo(0, 0);
+          applyRemoteLayoutFix();
+        }, 180);
+      }
+    });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', () => {
+        if (remoteFixActive) applyRemoteLayoutFix();
+      });
+    }
 
     // Touchpad laser
     let lastPadTs = 0;
